@@ -21,6 +21,7 @@ from .driver import (
     BaseAlgo,
     DNAscope,
     PangenomeSV,
+    ReadWriter,
 )
 from .job import Job
 from .logging import get_logger
@@ -31,7 +32,7 @@ from .stages.alignment import (
     PANGENOME_BWA_K,
     find_unzip,
 )
-from .stages.base import StageContext
+from .stages.base import StageContext, driver_job
 from .stages.cnv import CNV_MIN_VERSIONS
 from .stages.dedup import DedupStage
 from .stages.expansion import EXPANSION_MIN_VERSIONS
@@ -88,6 +89,13 @@ SENT_PANGENOME_MIN_VERSIONS = {
     "vg": None,
     "bcftools": packaging.version.Version("1.22"),
     "samtools": packaging.version.Version("1.16"),
+}
+
+# Bundles from this version on select the single-CRAM flow: the bwa and
+# lifted minimap2 alignments are written to one output alignment file
+SINGLE_CRAM_BUNDLE_VERSION = packaging.version.Version("2.0")
+SINGLE_CRAM_MIN_VERSIONS = {
+    "sentieon driver": packaging.version.Version("202503.05"),
 }
 
 logger = get_logger(__name__)
@@ -182,6 +190,8 @@ class SentieonPangenome(BasePangenome):
         self.skip_model_apply = False
         self.no_split_alignment = False
         self.skip_small_variants = False
+        # Set by `validate_bundle`
+        self.single_cram = False
 
     def _cnv_in_second_dag(self) -> bool:
         """CNV calling runs in the second, sex-aware DAG"""
@@ -237,6 +247,10 @@ class SentieonPangenome(BasePangenome):
         require_versions(
             SENT_PANGENOME_MIN_VERSIONS, skip=self.skip_version_check
         )
+        if self.single_cram:
+            require_versions(
+                SINGLE_CRAM_MIN_VERSIONS, skip=self.skip_version_check
+            )
 
         if not self.skip_version_check and self.sample_input:
             if not check_kmc_patch("kmc"):
@@ -336,6 +350,22 @@ class SentieonPangenome(BasePangenome):
         if bundle_pipeline != "Sentieon pangenome":
             self.logger.error("The model bundle is for a different pipeline.")
             sys.exit(2)
+        try:
+            bundle_version = packaging.version.Version(
+                str(bundle_info.get("bundleVersion", "1.0"))
+            )
+        except packaging.version.InvalidVersion:
+            self.logger.error(
+                "The model bundle has an invalid bundleVersion: '%s'",
+                bundle_info.get("bundleVersion"),
+            )
+            sys.exit(2)
+        self.single_cram = bundle_version >= SINGLE_CRAM_BUNDLE_VERSION
+        if self.single_cram:
+            self.logger.info(
+                "Model bundle version %s: writing a single alignment file",
+                bundle_version,
+            )
         self.pcr_free = ultima_pcr_free(
             self.logger,
             self.tech,
@@ -469,6 +499,10 @@ class SentieonPangenome(BasePangenome):
         out_gvcf = pathlib.Path(
             str(ctx.output_vcf).replace(".vcf.gz", ".g.vcf.gz")
         )
+        # The single-CRAM flow's only alignment output
+        out_aln = pathlib.Path(
+            str(ctx.output_vcf).replace(".vcf.gz", f"_deduped.{suffix}")
+        )
 
         # Intermediate file paths
         bwa_bam = self.tmp_dir.joinpath("sample-bwa.bam")
@@ -479,7 +513,10 @@ class SentieonPangenome(BasePangenome):
         sample_gfa = self.tmp_dir.joinpath("sample-hap.gfa")
         sample_fasta = self.tmp_dir.joinpath("sample-hap.fa")
         mm2_bam = self.tmp_dir.joinpath("sample-mm2.bam")
-        if not self.r1_fastq:
+        # Single-CRAM flow with BAM/CRAM input: the reads pgutil extract
+        # does not extract
+        linear_bam = self.tmp_dir.joinpath("sample-linear.bam")
+        if not self.r1_fastq and not self.single_cram:
             # with bam/cram input, output the realigned bam/cram
             mm2_bam = pathlib.Path(
                 str(ctx.output_vcf).replace(
@@ -522,7 +559,13 @@ class SentieonPangenome(BasePangenome):
             lanes = [(bwa_bam, ext_fastq)]
             bwa_jobs = []
             vg_with_bwa = False
-            dnascope_bams = copy.deepcopy(self.sample_input)
+            # The single-CRAM flow calls on the reads that are not
+            # realigned in place of the full input
+            dnascope_bams = (
+                [linear_bam]
+                if self.single_cram
+                else copy.deepcopy(self.sample_input)
+            )
             # ReadWriter cannot write to /dev/stdout directly; pre-create a
             # symlink so the driver writes to a real path that resolves to
             # its stdout (the pipe to pgutil extract).
@@ -545,6 +588,7 @@ class SentieonPangenome(BasePangenome):
                     self.tmp_dir,
                     rw_bam,
                     threads=self.cores,
+                    linear_bam=linear_bam if self.single_cram else None,
                 ),
                 "extract-kmc",
                 self.cores,
@@ -581,7 +625,10 @@ class SentieonPangenome(BasePangenome):
         dag.add_job(check_gfa_job, {gfa_job})
 
         # minimap2 alignment of the extracted fastq
-        dnascope_dependencies = set()
+        dnascope_dependencies: Set[Job] = set()
+        if not self.r1_fastq and self.single_cram:
+            # The extract job writes the linear BAM read downstream
+            dnascope_dependencies.add(extract_kmc_job)
         n_lanes = len(lanes)
         mm2_jobs: List[Job] = []
         mm2_bams: List[pathlib.Path] = []
@@ -605,10 +652,7 @@ class SentieonPangenome(BasePangenome):
         sr_alignments: List[pathlib.Path] = []
         cnvscope_deps: Set[Job] = set()
         if self.r1_fastq:
-            dnascope_bams.append(out_bwa_aln)
-            dnascope_bams.append(out_mm2_aln)
-
-            # Emit Dedup metrics for the primary (bwa) short-read alignment so
+            # Emit Dedup metrics for the primary short-read alignment so
             # they land in the metrics directory scanned by MultiQC.
             paths = MetricsPaths.from_output_vcf(ctx.output_vcf)
             dedup_metrics: Optional[pathlib.Path] = None
@@ -616,45 +660,65 @@ class SentieonPangenome(BasePangenome):
                 paths.ensure_dir(self.dry_run)
                 dedup_metrics = paths.dedup_metrics
 
-            bwa_dedup = DedupStage(
-                ctx=ctx,
-                tag="bwa",
-                inputs=[bam for bam, _ in lanes],
-                output=out_bwa_aln,
-                score_file=self.tmp_dir.joinpath("sample-bwa-score.txt.gz"),
-                dedup_metrics=dedup_metrics,
-            ).add_to(dag, bwa_lc_dependencies)
-            bwa_dedup_job = bwa_dedup.dedup_job
-            dnascope_dependencies.add(bwa_dedup_job)
-            mm2_dedup = DedupStage(
-                ctx=ctx,
-                tag="mm2",
-                inputs=mm2_bams,
-                output=out_mm2_aln,
-                score_file=self.tmp_dir.joinpath("sample-mm2-score.txt.gz"),
-                read_filters=[
-                    "IndelLeftAlignReadTransform,rgid="
-                    f"{self.fastq_readgroup['ID']}-mm2"
-                ],
-            ).add_to(dag, set(mm2_jobs))
-            dnascope_dependencies.add(mm2_dedup.dedup_job)
+            if self.single_cram:
+                # The bwa and lifted alignments hold disjoint reads, so one
+                # LocusCollector/Dedup pass merges them into the output
+                dedup = DedupStage(
+                    ctx=ctx,
+                    inputs=[bam for bam, _ in lanes] + mm2_bams,
+                    output=out_aln,
+                    score_file=self.tmp_dir.joinpath("sample-score.txt.gz"),
+                    dedup_metrics=dedup_metrics,
+                    read_filters=[self.mm2_left_align_filter()],
+                ).add_to(dag, bwa_lc_dependencies | set(mm2_jobs))
+                primary_aln = out_aln
+                primary_dedup_job = dedup.dedup_job
+                dnascope_bams.append(out_aln)
+                dnascope_dependencies.add(primary_dedup_job)
+            else:
+                dnascope_bams.append(out_bwa_aln)
+                dnascope_bams.append(out_mm2_aln)
+                bwa_dedup = DedupStage(
+                    ctx=ctx,
+                    tag="bwa",
+                    inputs=[bam for bam, _ in lanes],
+                    output=out_bwa_aln,
+                    score_file=self.tmp_dir.joinpath(
+                        "sample-bwa-score.txt.gz"
+                    ),
+                    dedup_metrics=dedup_metrics,
+                ).add_to(dag, bwa_lc_dependencies)
+                primary_aln = out_bwa_aln
+                primary_dedup_job = bwa_dedup.dedup_job
+                dnascope_dependencies.add(primary_dedup_job)
+                mm2_dedup = DedupStage(
+                    ctx=ctx,
+                    tag="mm2",
+                    inputs=mm2_bams,
+                    output=out_mm2_aln,
+                    score_file=self.tmp_dir.joinpath(
+                        "sample-mm2-score.txt.gz"
+                    ),
+                    read_filters=[self.mm2_left_align_filter()],
+                ).add_to(dag, set(mm2_jobs))
+                dnascope_dependencies.add(mm2_dedup.dedup_job)
 
-            sr_alignments = [out_bwa_aln]
-            cnvscope_deps = {bwa_dedup_job}
+            sr_alignments = [primary_aln]
+            cnvscope_deps = {primary_dedup_job}
 
             if not self.skip_metrics:
                 metrics_result = MetricsStage(
                     ctx=ctx,
-                    inputs=[out_bwa_aln],
+                    inputs=[primary_aln],
                     algos=self.pangenome_metrics_algos(paths),
                     rehead_metrics=paths.wgs,
-                ).add_to(dag, {bwa_dedup_job})
+                ).add_to(dag, {primary_dedup_job})
                 if not self.skip_multiqc:
                     multiqc_job = self.multiqc()
                     if multiqc_job:
                         dag.add_job(multiqc_job, metrics_result.terminal)
         else:
-            dnascope_bams.append(mm2_bam)
+            dnascope_bams.extend(mm2_bams)
             sr_alignments = list(self.sample_input)
 
         # Stash the short-read alignments for the second DAG
@@ -680,9 +744,6 @@ class SentieonPangenome(BasePangenome):
                 str(ctx.output_vcf).replace(".vcf.gz", "_sv.vcf.gz")
             )
 
-        if self.skip_small_variants and not self.call_svs:
-            return dag
-
         # UltimaPE: small variants only
         ultima_pe = (
             self.tech.upper() == ULTIMA_PE_PLATFORM
@@ -693,6 +754,33 @@ class SentieonPangenome(BasePangenome):
             read_filters.append("UltimaReadFilter")
         elif ultima_pe:
             read_filters.append(ULTIMA_PE_READ_FILTER)
+        run_calling = not (self.skip_small_variants and not self.call_svs)
+
+        # Single-CRAM flow with BAM/CRAM input, which is assumed to be
+        # deduplicated already: ReadWriter merges the linear and lifted
+        # alignments into the output, left-aligning the lifted reads'
+        # indels. It rides along with the calling pass unless that pass is
+        # limited to the BED intervals or filters reads the output keeps.
+        readwriter_with_calling = False
+        if self.single_cram and not self.r1_fastq:
+            left_align = self.mm2_left_align_filter()
+            if run_calling and self.bed is None and not read_filters:
+                readwriter_with_calling = True
+            else:
+                readwriter_job = driver_job(
+                    ctx,
+                    [ReadWriter(out_aln)],
+                    inputs=dnascope_bams,
+                    read_filter=[left_align],
+                    name="readwriter",
+                    task_name="alignment",
+                )
+                dag.add_job(readwriter_job, dnascope_dependencies)
+            read_filters = read_filters + [left_align]
+
+        if not run_calling:
+            return dag
+
         pcr_indel_model = dnascope_pcr_indel_model(
             self.pcr_free, self.pcr_indel_model
         )
@@ -721,6 +809,8 @@ class SentieonPangenome(BasePangenome):
                     prefix=self.contig_prefix(),
                 )
             )
+        if readwriter_with_calling:
+            algos.append(ReadWriter(out_aln))
         call = DNAscopeStage(
             ctx=ctx,
             algos=algos,
@@ -747,6 +837,10 @@ class SentieonPangenome(BasePangenome):
             if self.gvcf
             else "sample-snv_apply.vcf.gz"
         )
+        if self.single_cram:
+            # Every read is in a single alignment, so the depths need no
+            # update and the last step writes the output directly
+            snv_apply_vcf = small_variants_out
 
         # UltimaPE: post.lua with the hap-length table before DNAModelApply
         post: Optional[PostSpec] = None
@@ -785,11 +879,15 @@ class SentieonPangenome(BasePangenome):
             apply=apply_spec,
         ).add_to(dag, call.terminal)
 
-        # Update the overestimated AD/DP of the joint pileup
-        ad_update_job = self.build_count_ad_update_job(
-            small_variants_out, snv_apply_vcf
-        )
-        dag.add_job(ad_update_job, transfer_apply.terminal)
+        # Update the overestimated AD/DP of the joint pileup, where reads in
+        # both the bwa and the mm2 alignment were counted twice
+        small_variants_jobs: Set[Job] = set(transfer_apply.terminal)
+        if not self.single_cram:
+            ad_update_job = self.build_count_ad_update_job(
+                small_variants_out, snv_apply_vcf
+            )
+            dag.add_job(ad_update_job, transfer_apply.terminal)
+            small_variants_jobs = {ad_update_job}
 
         # Genotype the gVCF to also produce a regular VCF at output_vcf
         if self.gvcf:
@@ -799,7 +897,7 @@ class SentieonPangenome(BasePangenome):
                 output=ctx.output_vcf,
                 interval=self.bed,
                 dbsnp=self.dbsnp,
-            ).add_to(dag, {ad_update_job})
+            ).add_to(dag, small_variants_jobs)
 
         # CNV calling is sex-aware and runs in the second DAG
 
@@ -939,14 +1037,10 @@ class SentieonPangenome(BasePangenome):
         bundle = self.required(self.model_bundle, "model_bundle")
         reference = self.required(self.reference, "reference")
 
-        rg = (
-            self.fastq_readgroup
-            if self.fastq_readgroup
-            else self.bam_readgroups[0]
-        )
-        rg2 = copy.deepcopy(rg)
-        rg2["ID"] = rg2["ID"] + "-mm2"
-        rg2["LR"] = "1"
+        rg2 = copy.deepcopy(self.input_readgroup())
+        rg2["ID"] = self.mm2_rgid()
+        # The single-CRAM flow marks the lifted alignments with LR:2
+        rg2["LR"] = "2" if self.single_cram else "1"
 
         mm2_model: Union[str, pathlib.Path] = bundle.joinpath("minimap2.model")
         mm2_job = Job(
@@ -968,6 +1062,22 @@ class SentieonPangenome(BasePangenome):
             task_name="pangenome-alignment",
         )
         return mm2_job
+
+    def input_readgroup(self) -> Dict[str, str]:
+        """The readgroup of the fastq input, else of the first BAM/CRAM"""
+        return (
+            self.fastq_readgroup
+            if self.fastq_readgroup
+            else self.bam_readgroups[0]
+        )
+
+    def mm2_rgid(self) -> str:
+        """The readgroup ID of the lifted minimap2 alignments"""
+        return self.input_readgroup()["ID"] + "-mm2"
+
+    def mm2_left_align_filter(self) -> str:
+        """Left-align the indels of the lifted minimap2 alignments"""
+        return f"IndelLeftAlignReadTransform,rgid={self.mm2_rgid()}"
 
     def build_count_ad_update_job(
         self,

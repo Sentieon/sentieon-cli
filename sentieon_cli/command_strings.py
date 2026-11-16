@@ -1120,6 +1120,7 @@ def _readwriter_extract_cmds(
     rw_bam: pathlib.Path,
     out_fastq: pathlib.Path,
     threads: int = 1,
+    linear_bam: Optional[pathlib.Path] = None,
 ) -> Tuple[Command, Command]:
     """Read an aligned input once, writing the extracted reads to a fastq
     file and the full read stream to stdout.
@@ -1128,6 +1129,10 @@ def _readwriter_extract_cmds(
     it, which resolves to the driver's stdout (= the pipe to pgutil
     extract). Duplicate, secondary, and supplementary reads are excluded
     with `--output_flag_filter 0xf00:0`.
+
+    With ``linear_bam``, pgutil extract also writes the reads it does not
+    extract to that BAM, which it sorts by coordinate. Its input must then
+    be grouped by read name (see `cmd_collate_sam`).
     """
     driver = Driver(
         reference=reference,
@@ -1157,12 +1162,34 @@ def _readwriter_extract_cmds(
         str(extract_model),
         "-O",
         "fastq_compression=1",
+        *(["-b", str(linear_bam)] if linear_bam else []),
         "-o",
         str(out_fastq),
         "-a",
         "-",
     )
     return driver_cmd, extract_cmd
+
+
+def cmd_collate_sam(tmp_prefix: pathlib.Path, threads: int = 1) -> Command:
+    """Group a read stream by read name, from stdin to SAM on stdout.
+
+    Fast mode (`-f`) handles primary alignments only, as ReadWriter's
+    `--output_flag_filter 0xf00:0` leaves. pgutil extract reads the SAM:
+    with BAM input, its `-b` output can drop one mate of a pair.
+    """
+    return Command(
+        "samtools",
+        "collate",
+        "-f",
+        "-O",
+        "--output-fmt",
+        "SAM",
+        "-@",
+        str(threads),
+        "-",
+        str(tmp_prefix),
+    )
 
 
 def cmd_extract_kmc(
@@ -1174,7 +1201,13 @@ def cmd_extract_kmc(
     tmp_dir: pathlib.Path,
     rw_bam: pathlib.Path,
     threads: int = 1,
+    linear_bam: Optional[pathlib.Path] = None,
 ) -> Pipeline:
+    """Extract reads from aligned input and count k-mers across all reads.
+
+    With ``linear_bam``, the reads are grouped by name before pgutil
+    extract, which writes the reads it does not extract to that BAM.
+    """
     driver_cmd, extract_cmd = _readwriter_extract_cmds(
         input_aln,
         reference,
@@ -1182,6 +1215,7 @@ def cmd_extract_kmc(
         rw_bam,
         out_fastq,
         threads,
+        linear_bam=linear_bam,
     )
     kmc_cmd = Command(
         "kmc",
@@ -1194,6 +1228,11 @@ def cmd_extract_kmc(
         str(output_prefix),
         str(tmp_dir),
     )
+    if linear_bam:
+        collate_cmd = cmd_collate_sam(
+            tmp_dir.joinpath("extract-collate"), threads
+        )
+        return Pipeline(driver_cmd, collate_cmd, extract_cmd, kmc_cmd)
     return Pipeline(driver_cmd, extract_cmd, kmc_cmd)
 
 
