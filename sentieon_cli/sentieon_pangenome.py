@@ -837,9 +837,10 @@ class SentieonPangenome(BasePangenome):
             if self.gvcf
             else "sample-snv_apply.vcf.gz"
         )
-        if self.single_cram:
-            # Every read is in a single alignment, so the depths need no
-            # update and the last step writes the output directly
+        # No AD/DP update in the single-CRAM flow or with
+        # --skip_model_apply; the last step writes the output directly
+        update_depths = not self.single_cram and not self.skip_model_apply
+        if not update_depths:
             snv_apply_vcf = small_variants_out
 
         # UltimaPE: post.lua with the hap-length table before DNAModelApply
@@ -879,10 +880,8 @@ class SentieonPangenome(BasePangenome):
             apply=apply_spec,
         ).add_to(dag, call.terminal)
 
-        # Update the overestimated AD/DP of the joint pileup, where reads in
-        # both the bwa and the mm2 alignment were counted twice
         small_variants_jobs: Set[Job] = set(transfer_apply.terminal)
-        if not self.single_cram:
+        if update_depths:
             ad_update_job = self.build_count_ad_update_job(
                 small_variants_out, snv_apply_vcf
             )

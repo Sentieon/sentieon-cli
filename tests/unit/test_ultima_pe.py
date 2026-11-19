@@ -652,12 +652,11 @@ class TestPangenomeDag:
         assert f"{t}/sample-dnascope_transfer.vcf.gz" in str(
             job_named(dag, "merge-trim-concat").shell
         )
+        # post.lua writes the final output; no AD update
+        assert "sad-lad-update" not in names
         assert str(job_named(dag, "post-lua").shell).endswith(
-            f"{t}/sample-snv_apply.vcf.gz"
+            str(files["out"])
         )
-        update = job_named(dag, "sad-lad-update")
-        assert f"--input_vcf {t}/sample-snv_apply.vcf.gz" in str(update.shell)
-        assert dep_names(dag, update) == ["post-lua"]
 
     @pytest.mark.parametrize("tech", ["ULTIMA", "ILLUMINA"])
     def test_other_platforms_are_unchanged(self, files, tech):

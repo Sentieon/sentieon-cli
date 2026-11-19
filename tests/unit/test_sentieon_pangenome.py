@@ -203,35 +203,44 @@ class TestSentieonPangenome:
         # Verify DAG is created
         assert isinstance(dag, DAG)
 
-        # Check that model-apply job is NOT present
-        job_names = [job.name for job in dag.waiting_jobs]
+        # Neither the model apply nor the AD update runs
+        job_names, _ = self._get_all_job_names(dag)
         assert "model-apply" not in job_names
+        assert "sad-lad-update" not in job_names
 
-        # Verify that the concat job writes the intermediate,
-        # which the AD-update job then rewrites to the final output
-        # Find the merge-trim-concat job
-        concat_job = None
-        for job in dag.waiting_jobs:
-            if job.name == "merge-trim-concat":
-                concat_job = job
-                break
-
-        assert concat_job is not None
-        # Check that the first argument (output file) is set to the intermediate
+        # The concat job of the transfer writes the final output
+        concat_job = next(
+            j for j in dag.waiting_jobs if j.name == "merge-trim-concat"
+        )
         args_str = " ".join(
             [str(arg) for arg in concat_job.shell.nodes[0].args]
         )
-        assert str(self.snv_apply_vcf(pipeline)) in args_str
-        assert str(pipeline.output_vcf) not in args_str
+        assert str(pipeline.output_vcf) in args_str
+        assert str(self.snv_apply_vcf(pipeline)) not in args_str
 
-        # The AD-update job writes the final output and depends
-        # on the concat job
-        _, all_jobs = self._get_all_job_names(dag)
-        ad_update_job = next(j for j in all_jobs if j.name == "sad-lad-update")
-        update_cmd = str(ad_update_job.shell)
-        assert f"--input_vcf {self.snv_apply_vcf(pipeline)}" in update_cmd
-        assert f"--output_vcf {pipeline.output_vcf}" in update_cmd
-        assert dag.waiting_jobs[ad_update_job] == {concat_job}
+    def test_skip_model_apply_gvcf(self):
+        """With --skip_model_apply and --gvcf, the transfer writes the
+        final gVCF, and GVCFtyper reads it"""
+        pipeline = self.create_pipeline()
+        pipeline.skip_model_apply = True
+        pipeline.gvcf = True
+        dag = pipeline.build_dag()
+
+        job_names, all_jobs = self._get_all_job_names(dag)
+        assert "model-apply" not in job_names
+        assert "sad-lad-update" not in job_names
+
+        expected_gvcf = str(pipeline.output_vcf).replace(
+            ".vcf.gz", ".g.vcf.gz"
+        )
+        concat_job = next(j for j in all_jobs if j.name == "merge-trim-concat")
+        concat_cmd = str(concat_job.shell)
+        assert expected_gvcf in concat_cmd
+        assert str(self.snv_apply_vcf(pipeline)) not in concat_cmd
+
+        gvcftyper_job = next(j for j in all_jobs if j.name == "gvcftyper")
+        assert expected_gvcf in str(gvcftyper_job.shell)
+        assert dag.waiting_jobs[gvcftyper_job] == {concat_job}
 
     def test_gq_bands_override(self):
         """--gq_bands reaches DNAscope"""
