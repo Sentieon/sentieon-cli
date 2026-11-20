@@ -108,6 +108,11 @@ class TestBundleDetection(SingleCramBase):
             assert arg not in shells.replace("_mm2_deduped.", "")
         assert "LR:1" in str(self.job(dag, "mm2-lift").shell)
         assert "sad-lad-update" in self.names(dag)
+        assert " -S -PG " in str(self.job(dag, "extract-kmc").shell)
+
+    def test_default_flow_fastq_keeps_the_read_name_suffix(self):
+        dag = self.base.create_fastq_pipeline().build_dag()
+        assert " -S -PG " in str(self.job(dag, "bwa-extract").shell)
 
 
 class TestBamInput(SingleCramBase):
@@ -130,7 +135,38 @@ class TestBamInput(SingleCramBase):
             f"-o {self.tmp}/sample-bwa.fq.gz -a -" in extract
         )
         assert "bam_need_sort" not in extract
+        # The extracted reads keep their names
+        assert " -S " not in extract and "-PG" not in extract
         assert kmc.startswith("kmc ")
+
+    @pytest.mark.parametrize(
+        "tech", ["Ultima", "ULTIMA", "Axelios", "AXELIOS"]
+    )
+    def test_single_end_reads_are_not_collated(self, tech):
+        pipeline = self.bam_pipeline(tech=tech)
+        dag = pipeline.build_dag()
+        cmd = str(self.job(dag, "extract-kmc").shell)
+        assert "samtools collate" not in cmd
+        rw, extract, kmc = cmd.split(" | ")
+        assert rw.endswith(f"{self.tmp}/extract-kmc-rw.bam")
+        assert extract.startswith("sentieon pgutil extract")
+        assert f"-b {self.tmp}/sample-linear.bam" in extract
+        assert " -S " not in extract
+
+    @pytest.mark.parametrize("tech", ["Illumina", "Element", "UltimaPE"])
+    def test_paired_end_reads_are_collated(self, tech):
+        dag = self.bam_pipeline(tech=tech).build_dag()
+        assert "samtools collate" in str(self.job(dag, "extract-kmc").shell)
+
+    def test_axelios_has_no_read_filter(self):
+        """AXELIOS data needs no UltimaReadFilter, so ReadWriter rides
+        along with the calling pass"""
+        dag = self.bam_pipeline(tech="AXELIOS").build_dag()
+        call = str(self.job(dag, "dnascope").shell)
+        assert "UltimaReadFilter" not in call
+        assert f"--read_filter {LEFT_ALIGN} " in call
+        assert f"--algo ReadWriter {self.out_aln}" in call
+        assert "readwriter" not in self.names(dag)
 
     def test_single_minimap2_pass(self):
         dag = self.bam_pipeline().build_dag()
@@ -274,6 +310,8 @@ class TestFastqInput(SingleCramBase):
         cmd = str(self.job(dag, "bwa-extract").shell)
         assert f"-b {self.tmp}/sample-bwa.bam" in cmd
         assert "samtools collate" not in cmd
+        # The extracted reads keep their names
+        assert " -S " not in cmd and "-PG" not in cmd
 
     def test_calling_reads_the_output(self):
         dag = self.fastq_pipeline().build_dag()
@@ -342,3 +380,45 @@ class TestCommandStrings:
         else:
             assert "samtools collate" not in cmd and " -b " not in cmd
             assert "rw.bam | sentieon pgutil extract" in cmd
+        assert " -S -PG " in cmd
+
+    def test_extract_kmc_without_collate_or_suffix(self):
+        cmd = str(
+            cmds.cmd_extract_kmc(
+                pathlib.Path("kmers"),
+                pathlib.Path("ext.fq.gz"),
+                [pathlib.Path("in.cram")],
+                pathlib.Path("ref.fa"),
+                pathlib.Path("extract.model"),
+                pathlib.Path("tmp"),
+                pathlib.Path("rw.bam"),
+                threads=8,
+                linear_bam=pathlib.Path("linear.bam"),
+                qname_suffix=None,
+                collate=False,
+            )
+        )
+        assert "samtools collate" not in cmd
+        assert (
+            "rw.bam | sentieon pgutil extract -t 8 -T tp,t0 -m extract.model "
+            "-O fastq_compression=1 -b linear.bam -o ext.fq.gz -a - | kmc "
+        ) in cmd
+
+    @pytest.mark.parametrize("suffix", ["-PG", None])
+    def test_bwa_extract_suffix(self, suffix):
+        cmd = str(
+            cmds.cmd_bwa_extract(
+                pathlib.Path("bwa.bam"),
+                pathlib.Path("ext.fq.gz"),
+                pathlib.Path("ref.fa"),
+                [pathlib.Path("r1.fq.gz")],
+                [pathlib.Path("r2.fq.gz")],
+                "@RG\\tID:rg1\\tSM:s1",
+                pathlib.Path("extract.model"),
+                pathlib.Path("bwa.model"),
+                threads=8,
+                qname_suffix=suffix,
+            )
+        )
+        flags = "-S -PG " if suffix else ""
+        assert f"sentieon pgutil extract -t 8 {flags}-m extract.model" in cmd

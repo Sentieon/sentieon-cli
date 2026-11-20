@@ -404,17 +404,27 @@ class TestSentieonPangenome:
             ),
         ],
     )
-    def test_ultima_pcr_free(self, overrides, model, warns):
-        """An Ultima bundle sets --pcr_free unless overridden"""
-        pipeline = self.validated_pipeline("Ultima", **overrides)
+    @pytest.mark.parametrize(
+        "platform, name", [("Ultima", "ULTIMA"), ("Axelios", "AXELIOS")]
+    )
+    def test_ultima_pcr_free(self, overrides, model, warns, platform, name):
+        """An Ultima or AXELIOS bundle sets --pcr_free unless overridden"""
+        pipeline = self.validated_pipeline(platform, **overrides)
         job = self._dnascope_job(pipeline)
 
         assert f"--pcr_indel_model {model}" in str(job.shell)
-        assert self.warned(pipeline) is warns
+        assert self.warned(pipeline, name) is warns
 
-    def test_ultima_skip_small_variants_does_not_warn(self):
-        pipeline = self.validated_pipeline("Ultima", skip_small_variants=True)
-        assert not self.warned(pipeline)
+    @pytest.mark.parametrize(
+        "platform, name", [("Ultima", "ULTIMA"), ("AXELIOS", "AXELIOS")]
+    )
+    def test_ultima_skip_small_variants_does_not_warn(self, platform, name):
+        pipeline = self.validated_pipeline(platform, skip_small_variants=True)
+        assert not self.warned(pipeline, name)
+
+    def test_pcr_free_help_names_axelios(self):
+        help_text = SentieonPangenome.params["pcr_free"]["help"]
+        assert "Ultima and AXELIOS" in help_text
 
     def test_other_platforms_keep_the_pcr_indel_model(self):
         pipeline = self.validated_pipeline("Illumina")
@@ -456,15 +466,18 @@ class TestSentieonPangenome:
         return next(j for j in all_jobs if j.name == "dnascope")
 
     @staticmethod
-    def warned(pipeline) -> bool:
+    def warned(pipeline, name="ULTIMA") -> bool:
+        message = f"`--pcr_free` is set automatically with {name} input."
         return any(
-            c.args == ("`--pcr_free` is set automatically with Ultima input.",)
+            c.args == (message,)
             for c in pipeline.logger.warning.call_args_list
         )
 
-    def test_segdup_ultima_lowers_min_map_qual(self):
-        """Ultima input overrides segdup-caller's default min_map_qual"""
-        assert "--set main.min_map_qual=30" in self.build_segdup_cmd("Ultima")
+    @pytest.mark.parametrize("platform", ["Ultima", "AXELIOS", "Axelios"])
+    def test_segdup_ultima_lowers_min_map_qual(self, platform):
+        """Ultima and AXELIOS input override segdup-caller's default
+        min_map_qual"""
+        assert "--set main.min_map_qual=30" in self.build_segdup_cmd(platform)
 
     @pytest.mark.parametrize("platform", ["Illumina", "Ultima", "UltimaPE"])
     def test_expansion_runs_on_every_short_read_platform(self, platform):
@@ -495,16 +508,37 @@ class TestSentieonPangenome:
             pipeline.validate_expansion()
         return check
 
-    @pytest.mark.parametrize("platform", ["Ultima", "ULTIMA"])
+    @pytest.mark.parametrize(
+        "platform", ["Ultima", "ULTIMA", "Axelios", "AXELIOS"]
+    )
     def test_expansion_on_ultima_needs_sentieon_fork(self, platform):
-        """Single-end Ultima data exits 2 with Illumina's ExpansionHunter"""
+        """Single-end Ultima or AXELIOS data exits 2 with Illumina's
+        ExpansionHunter"""
         with pytest.raises(SystemExit) as exc:
             self.validate_expansion_with(platform, read_mode=False)
         assert exc.value.code == 2
 
-    def test_expansion_on_ultima_with_sentieon_fork(self):
-        check = self.validate_expansion_with("Ultima", read_mode=True)
+    @pytest.mark.parametrize("platform", ["Ultima", "AXELIOS"])
+    def test_expansion_on_ultima_with_sentieon_fork(self, platform):
+        check = self.validate_expansion_with(platform, read_mode=True)
         check.assert_called_once_with()
+
+    @pytest.mark.parametrize(
+        "platform, name", [("Ultima", "Ultima"), ("axelios", "AXELIOS")]
+    )
+    def test_expansion_fork_error_names_the_platform(self, platform, name):
+        pipeline = self.create_pipeline()
+        pipeline.tech = platform
+        pipeline.expansion_catalog = self.mock_dir / "catalog.json"
+        pipeline.skip_version_check = False
+        with patch("sentieon_cli.sentieon_pangenome.require_versions"), patch(
+            "sentieon_cli.base_pangenome.check_expansion_hunter_read_mode",
+            return_value=False,
+        ), pytest.raises(SystemExit):
+            pipeline.validate_expansion()
+        args = pipeline.logger.error.call_args.args
+        assert "single-end %s data" in args[0]
+        assert args[1] == name
 
     @pytest.mark.parametrize("platform", ["Illumina", "UltimaPE"])
     def test_expansion_on_paired_end_allows_any_build(self, platform):

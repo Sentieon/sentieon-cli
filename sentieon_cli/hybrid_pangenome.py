@@ -53,10 +53,11 @@ from .stages.small_variants import (
 )
 from .stages.sv import LongReadSVStage
 from .stages.transfer import TransferConfig
-from .stages.ultima_pe import ultima_pcr_free
+from .stages.ultima_pe import ULTIMA_PLATFORMS
 from .util import (
     __version__,
     check_kmc_patch,
+    default_pcr_free,
     executable_version,
     parse_rg_line,
     path_arg,
@@ -448,12 +449,13 @@ class HybridPangenome(BasePangenome):
         if bundle_pipeline and bundle_pipeline != "Hybrid pangenome":
             self.logger.error("The model bundle is for a different pipeline.")
             sys.exit(2)
-        self.pcr_free = ultima_pcr_free(
+        self.pcr_free = default_pcr_free(
             self.logger,
             self.shortread_platform,
             pcr_free=self.pcr_free,
             pcr_indel_model=self.pcr_indel_model,
             skip_small_variants=self.skip_small_variants,
+            pcr_free_platforms=ULTIMA_PLATFORMS,
         )
 
         bundle_members = set(ar_load(str(self.model_bundle)))

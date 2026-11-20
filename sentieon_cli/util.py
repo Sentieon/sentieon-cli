@@ -5,6 +5,7 @@ Utility functions
 import argparse
 from enum import Enum
 import gzip
+import logging
 from importlib.metadata import PackageNotFoundError, version
 import multiprocessing as mp
 import os
@@ -482,6 +483,26 @@ def vcf_id(in_vcf: pathlib.Path) -> Optional[str]:
         logger.error("%s", err)
         return None
     return vcf_id_from_header(header)
+
+
+def default_pcr_free(
+    logger: logging.Logger,
+    platform: str,
+    *,
+    pcr_free: bool,
+    pcr_indel_model: Optional[str],
+    skip_small_variants: bool,
+    pcr_free_platforms: Iterable[str],
+) -> bool:
+    """The run's `--pcr_free` value, which is always set when the model
+    bundle's platform is one of the ``pcr_free_platforms``"""
+    if platform.upper() not in {p.upper() for p in pcr_free_platforms}:
+        return pcr_free
+    if not (pcr_free or pcr_indel_model is not None or skip_small_variants):
+        logger.warning(
+            f"`--pcr_free` is set automatically with {platform} input."
+        )
+    return True
 
 
 def check_expansion_hunter_read_mode(cmd: str = "ExpansionHunter") -> bool:

@@ -53,12 +53,13 @@ from .stages.transfer import TransferConfig
 from .stages.ultima_pe import (
     ULTIMA_PE_PLATFORM,
     ULTIMA_PE_READ_FILTER,
-    ultima_pcr_free,
+    ULTIMA_PLATFORMS,
     ultima_pe_env,
     ultima_pe_repeat_model,
     validate_ultima_pe,
 )
 from .util import (
+    default_pcr_free,
     library_preloaded,
     parse_rg_line,
     path_arg,
@@ -383,12 +384,13 @@ class DNAscopePipeline(BasePipeline):
         ).upper()
         if self.tech == ULTIMA_PE_PLATFORM:
             self.validate_ultima_pe_bundle(bundle, bundle_info)
-        self.pcr_free = ultima_pcr_free(
+        self.pcr_free = default_pcr_free(
             self.logger,
             self.tech,
             pcr_free=self.pcr_free,
             pcr_indel_model=self.pcr_indel_model,
             skip_small_variants=self.skip_small_variants,
+            pcr_free_platforms=ULTIMA_PLATFORMS,
         )
         bundle_vcf_id = bundle_info.get("SentieonVcfID")
 

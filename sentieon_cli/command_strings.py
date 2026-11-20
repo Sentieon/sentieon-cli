@@ -1121,6 +1121,7 @@ def _readwriter_extract_cmds(
     out_fastq: pathlib.Path,
     threads: int = 1,
     linear_bam: Optional[pathlib.Path] = None,
+    qname_suffix: Optional[str] = "-PG",
 ) -> Tuple[Command, Command]:
     """Read an aligned input once, writing the extracted reads to a fastq
     file and the full read stream to stdout.
@@ -1133,6 +1134,9 @@ def _readwriter_extract_cmds(
     With ``linear_bam``, pgutil extract also writes the reads it does not
     extract to that BAM, which it sorts by coordinate. Its input must then
     be grouped by read name (see `cmd_collate_sam`).
+
+    ``qname_suffix`` is added to the names of the extracted reads; None
+    keeps their names.
     """
     driver = Driver(
         reference=reference,
@@ -1156,8 +1160,7 @@ def _readwriter_extract_cmds(
         str(threads),
         "-T",
         "tp,t0",
-        "-S",
-        "-PG",
+        *(["-S", qname_suffix] if qname_suffix else []),
         "-m",
         str(extract_model),
         "-O",
@@ -1202,11 +1205,14 @@ def cmd_extract_kmc(
     rw_bam: pathlib.Path,
     threads: int = 1,
     linear_bam: Optional[pathlib.Path] = None,
+    qname_suffix: Optional[str] = "-PG",
+    collate: bool = True,
 ) -> Pipeline:
     """Extract reads from aligned input and count k-mers across all reads.
 
-    With ``linear_bam``, the reads are grouped by name before pgutil
-    extract, which writes the reads it does not extract to that BAM.
+    With ``linear_bam``, pgutil extract writes the reads it does not
+    extract to that BAM, and with ``collate`` the reads are first grouped
+    by name. Single-end reads have no mates to group.
     """
     driver_cmd, extract_cmd = _readwriter_extract_cmds(
         input_aln,
@@ -1216,6 +1222,7 @@ def cmd_extract_kmc(
         out_fastq,
         threads,
         linear_bam=linear_bam,
+        qname_suffix=qname_suffix,
     )
     kmc_cmd = Command(
         "kmc",
@@ -1228,7 +1235,7 @@ def cmd_extract_kmc(
         str(output_prefix),
         str(tmp_dir),
     )
-    if linear_bam:
+    if linear_bam and collate:
         collate_cmd = cmd_collate_sam(
             tmp_dir.joinpath("extract-collate"), threads
         )
@@ -1419,6 +1426,7 @@ def cmd_bwa_extract(
     bwa_k: str = "2000000",
     numa: Optional[str] = None,
     split: Optional[str] = None,
+    qname_suffix: Optional[str] = "-PG",
 ) -> Pipeline:
     """BWA alignment with pgutil extract
 
@@ -1488,8 +1496,7 @@ def cmd_bwa_extract(
         "extract",
         "-t",
         str(threads),
-        "-S",
-        "-PG",
+        *(["-S", qname_suffix] if qname_suffix else []),
         "-m",
         str(extract_model),
         "-O",

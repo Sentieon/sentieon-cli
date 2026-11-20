@@ -27,13 +27,14 @@ from sentieon_cli.stages.small_variants import (
 from sentieon_cli.stages.transfer import TransferConfig
 from sentieon_cli.stages.ultima_pe import (
     ULTIMA_PE_MIN_VERSIONS,
+    ULTIMA_PLATFORMS,
     HapTableStage,
     PrimaryIndexStage,
     haplen_intervals,
     primary_contigs,
-    ultima_pcr_free,
     ultima_pe_env,
 )
+from sentieon_cli.util import default_pcr_free
 from tests.utils.test_helpers import write_bundle
 
 VCF_ID = "pop-vcf-v1"
@@ -475,21 +476,20 @@ def pangenome_pipeline(files, **overrides) -> SentieonPangenome:
     return pipeline
 
 
-class TestUltimaPcrFree:
-    """`ultima_pcr_free` over the Ultima and other platform names"""
-
-    WARNING = "`--pcr_free` is set automatically with Ultima input."
+class TestDefaultPcrFree:
+    """`default_pcr_free` over the platforms that are always PCR-free"""
 
     @staticmethod
-    def run(platform, **overrides):
+    def run(platform, platforms=ULTIMA_PLATFORMS, **overrides):
         logger = MagicMock()
         kwargs = {
             "pcr_free": False,
             "pcr_indel_model": None,
             "skip_small_variants": False,
+            "pcr_free_platforms": platforms,
             **overrides,
         }
-        return ultima_pcr_free(logger, platform, **kwargs), logger
+        return default_pcr_free(logger, platform, **kwargs), logger
 
     @pytest.mark.parametrize(
         "platform", ["Ultima", "ULTIMA", "UltimaPE", "ULTIMAPE", "ultimape"]
@@ -498,7 +498,18 @@ class TestUltimaPcrFree:
         pcr_free, logger = self.run(platform)
 
         assert pcr_free is True
-        logger.warning.assert_called_once_with(self.WARNING)
+        logger.warning.assert_called_once_with(
+            f"`--pcr_free` is set automatically with {platform} input."
+        )
+
+    @pytest.mark.parametrize("platform", ["AXELIOS", "Axelios"])
+    def test_any_platform_can_be_pcr_free(self, platform):
+        pcr_free, logger = self.run(platform, platforms=("axelios",))
+
+        assert pcr_free is True
+        logger.warning.assert_called_once_with(
+            f"`--pcr_free` is set automatically with {platform} input."
+        )
 
     @pytest.mark.parametrize(
         "overrides",
@@ -514,10 +525,13 @@ class TestUltimaPcrFree:
         assert pcr_free is True
         logger.warning.assert_not_called()
 
+    @pytest.mark.parametrize("platforms", [ULTIMA_PLATFORMS, ()])
     @pytest.mark.parametrize("platform", ["Illumina", "", "element"])
     @pytest.mark.parametrize("value", [True, False])
-    def test_other_platforms_keep_the_argument(self, platform, value):
-        pcr_free, logger = self.run(platform, pcr_free=value)
+    def test_other_platforms_keep_the_argument(
+        self, platform, value, platforms
+    ):
+        pcr_free, logger = self.run(platform, platforms, pcr_free=value)
 
         assert pcr_free is value
         logger.warning.assert_not_called()

@@ -329,7 +329,7 @@ class TestUltimaPcrFree:
     @staticmethod
     def warned(pipeline) -> bool:
         return any(
-            c.args == ("`--pcr_free` is set automatically with Ultima input.",)
+            c.args == ("`--pcr_free` is set automatically with ULTIMA input.",)
             for c in pipeline.logger.warning.call_args_list
         )
 

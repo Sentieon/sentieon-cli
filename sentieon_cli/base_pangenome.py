@@ -43,6 +43,7 @@ from .stages.t1k import (
     T1KResult,
     T1KStage,
 )
+from .stages.ultima_pe import SINGLE_END_PLATFORMS, ULTIMA_PLATFORM
 from .util import (
     VcfHeaderError,
     check_expansion_hunter_read_mode,
@@ -734,17 +735,20 @@ class BasePangenome(BasePipeline):
         return results
 
     def validate_expansion_platform(self, platform: str) -> None:
-        """Exit if single-end Ultima data lacks Sentieon's ExpansionHunter"""
+        """Exit if single-end data (Ultima, AXELIOS) lacks Sentieon's
+        ExpansionHunter"""
         # `UltimaPE` is paired-end, which Illumina's release also handles
-        if self.skip_version_check or platform.upper() != "ULTIMA":
+        platform = platform.upper()
+        if self.skip_version_check or platform not in SINGLE_END_PLATFORMS:
             return
         if not check_expansion_hunter_read_mode():
             self.logger.error(
-                "`--expansion_catalog` with single-end Ultima data requires "
+                "`--expansion_catalog` with single-end %s data requires "
                 "Sentieon's ExpansionHunter "
                 "(https://github.com/Sentieon/ExpansionHunter). The "
                 "`ExpansionHunter` on the PATH does not have its "
-                "`--read-mode` option."
+                "`--read-mode` option.",
+                "Ultima" if platform == ULTIMA_PLATFORM else platform,
             )
             sys.exit(2)
 

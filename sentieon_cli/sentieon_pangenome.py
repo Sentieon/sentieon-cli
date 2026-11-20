@@ -52,12 +52,15 @@ from .stages.small_variants import (
 )
 from .stages.transfer import TransferConfig
 from .stages.ultima_pe import (
+    AXELIOS_PLATFORM,
+    SINGLE_END_PLATFORMS,
     ULTIMA_PE_PLATFORM,
     ULTIMA_PE_READ_FILTER,
+    ULTIMA_PLATFORM,
+    ULTIMA_PLATFORMS,
     HapTableResult,
     HapTableStage,
     PrimaryIndexStage,
-    ultima_pcr_free,
     ultima_pe_env,
     ultima_pe_repeat_model,
     validate_ultima_pe,
@@ -65,6 +68,7 @@ from .stages.ultima_pe import (
 from .util import (
     __version__,
     check_kmc_patch,
+    default_pcr_free,
     parse_rg_line,
     path_arg,
     require_versions,
@@ -170,6 +174,10 @@ class SentieonPangenome(BasePangenome):
                 "action": "store_true",
             },
         }
+    )
+    params["pcr_free"]["help"] = (
+        "Use arguments for PCR-free data processing. Set automatically with "
+        "Ultima and AXELIOS model bundles."
     )
 
     positionals = BasePangenome.positionals
@@ -366,12 +374,13 @@ class SentieonPangenome(BasePangenome):
                 "Model bundle version %s: writing a single alignment file",
                 bundle_version,
             )
-        self.pcr_free = ultima_pcr_free(
+        self.pcr_free = default_pcr_free(
             self.logger,
             self.tech,
             pcr_free=self.pcr_free,
             pcr_indel_model=self.pcr_indel_model,
             skip_small_variants=self.skip_small_variants,
+            pcr_free_platforms=ULTIMA_PLATFORMS + (AXELIOS_PLATFORM,),
         )
 
         bundle_members = set(ar_load(str(self.model_bundle)))
@@ -589,6 +598,8 @@ class SentieonPangenome(BasePangenome):
                     rw_bam,
                     threads=self.cores,
                     linear_bam=linear_bam if self.single_cram else None,
+                    qname_suffix=None if self.single_cram else "-PG",
+                    collate=not self.single_end(),
                 ),
                 "extract-kmc",
                 self.cores,
@@ -957,6 +968,7 @@ class SentieonPangenome(BasePangenome):
             unzip=find_unzip(self.logger),
             numa_nodes=self.numa_nodes,
             bwa_k=PANGENOME_BWA_K,
+            qname_suffix=None if self.single_cram else "-PG",
         )
 
     def build_haplotypes_job(
@@ -1062,6 +1074,10 @@ class SentieonPangenome(BasePangenome):
         )
         return mm2_job
 
+    def single_end(self) -> bool:
+        """Does the model bundle's platform have single-end reads?"""
+        return self.tech.upper() in SINGLE_END_PLATFORMS
+
     def input_readgroup(self) -> Dict[str, str]:
         """The readgroup of the fastq input, else of the first BAM/CRAM"""
         return (
@@ -1132,14 +1148,14 @@ class SentieonPangenome(BasePangenome):
 
             # SegDup calling consumes the small-variant VCF and the
             # inferred sex. segdup-caller's default `main.min_map_qual`
-            # of 45 is too strict for Ultima alignments.
+            # of 45 is too strict for Ultima and AXELIOS alignments.
             self.add_segdup(
                 dag,
                 ctx,
                 self.sr_alignments[0],
                 overrides=(
                     ["main.min_map_qual=30"]
-                    if self.tech.upper() == "ULTIMA"
+                    if self.tech.upper() in (ULTIMA_PLATFORM, AXELIOS_PLATFORM)
                     else ()
                 ),
             )
