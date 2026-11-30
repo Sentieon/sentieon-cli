@@ -54,7 +54,6 @@ def validate_ultima_pe(
     logger: logging.Logger,
     bundle_members: Iterable[str],
     *,
-    gvcf: bool,
     bed: Optional[pathlib.Path],
     skip_version_check: bool,
 ) -> None:
@@ -65,12 +64,6 @@ def validate_ultima_pe(
         logger.error(
             "Expected model files not found in the model bundle file: %s",
             ", ".join(missing),
-        )
-        sys.exit(2)
-    if gvcf:
-        logger.error(
-            "The `--gvcf` argument is not supported with an UltimaPE model "
-            "bundle."
         )
         sys.exit(2)
     if bed is None:

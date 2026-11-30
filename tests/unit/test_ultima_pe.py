@@ -227,7 +227,7 @@ class TestLinearDag:
         assert str(post.shell) == (
             f"sentieon driver --reference {files['ref']} --thread_count 2 "
             f"--interval {files['bed']} --algo Lua {b}/ultima.model "
-            f"--repeat-model {t}/sample-repeat.model --lambda 2 --nofilt "
+            f"--repeat-model {t}/sample-repeat.model --lambda 2 "
             f"{t}/sample-dnascope_transfer.vcf.gz "
             f"{t}/sample-dnascope_nofilt.vcf.gz"
         )
@@ -276,9 +276,50 @@ class TestLinearDag:
 
         post = job_named(dag, "post-lua")
         raw = str(files["out"])[:-7] + "_tmp.vcf.gz"
-        assert f"--nofilt {raw} " in str(post.shell)
+        assert f"--lambda 2 {raw} " in str(post.shell)
         assert dep_names(dag, post) == ["dnascope"]
         assert dep_names(dag, job_named(dag, "model-apply")) == ["post-lua"]
+
+    def test_gvcf(self, files):
+        dag = build(linear_pipeline(files, gvcf=True))
+
+        b, t, ref = files["bundle"], files["tmp"], files["ref"]
+        out = str(files["out"])[:-7]
+        assert str(job_named(dag, "dnascope").shell) == (
+            f"env HMGL_TABLES={b} sentieon driver --input {files['bam']} "
+            f"--reference {ref} --thread_count 2 "
+            f"--interval {files['bed']} --read_filter {READ_FILTER} "
+            f"--algo DNAscope --emit_mode gvcf --model {b}/dnascope.model "
+            f"--pcr_indel_model NONE --gq_bands 10-60/10 {out}_tmp.g.vcf.gz "
+            f"{REPEAT_MODEL_ARGS} {t}/sample-repeat.model"
+        )
+        concat = job_named(dag, "merge-trim-concat")
+        assert f"--output {t}/sample-dnascope_transfer.g.vcf.gz " in str(
+            concat.shell
+        )
+        post = job_named(dag, "post-lua")
+        assert str(post.shell) == (
+            f"sentieon driver --reference {ref} --thread_count 2 "
+            f"--interval {files['bed']} --algo Lua {b}/ultima.model "
+            f"--repeat-model {t}/sample-repeat.model --lambda 2 "
+            f"{t}/sample-dnascope_transfer.g.vcf.gz "
+            f"{t}/sample-dnascope_nofilt.vcf.gz"
+        )
+        apply_job = job_named(dag, "model-apply")
+        assert str(apply_job.shell) == (
+            f"sentieon driver --reference {ref} --thread_count 2 "
+            f"--algo DNAModelApply --model {b}/dnascope.model "
+            f"--vcf {t}/sample-dnascope_nofilt.vcf.gz {out}.g.vcf.gz"
+        )
+        typer = job_named(dag, "gvcftyper")
+        assert str(typer.shell) == (
+            f"sentieon driver --reference {ref} --thread_count 2 "
+            f"--interval {files['bed']} --algo GVCFtyper "
+            f"--vcf {out}.g.vcf.gz {files['out']}"
+        )
+        assert dep_names(dag, post) == ["merge-trim-concat"]
+        assert dep_names(dag, apply_job) == ["post-lua"]
+        assert dep_names(dag, typer) == ["model-apply"]
 
     @pytest.mark.parametrize("platform", ["UltimaPE", "ULTIMAPE", "ultimape"])
     def test_platform_is_case_insensitive(self, files, platform):
@@ -319,9 +360,10 @@ class TestLinearValidation:
         pipeline = linear_pipeline(files)
         exits_with(pipeline.validate, pipeline.logger, member)
 
-    def test_gvcf_is_refused(self, files):
+    def test_gvcf_is_accepted(self, files):
         pipeline = linear_pipeline(files, gvcf=True)
-        exits_with(pipeline.validate, pipeline.logger, "`--gvcf`")
+        pipeline.validate()
+        pipeline.logger.error.assert_not_called()
 
     def test_skip_small_variants_needs_no_flow_members(self, files):
         write_ultima_pe_bundle(files["bundle"], members=[])
@@ -595,7 +637,7 @@ class TestPangenomeDag:
             f"sentieon driver --reference {files['ref']} --thread_count 2 "
             f"--interval {files['bed']} --algo Lua {b}/ultima.model "
             f"--repeat-model {t}/sample-repeat.model "
-            f"--hap-table {t}/haplen.tsv.gz --lambda 2 --nofilt "
+            f"--hap-table {t}/haplen.tsv.gz --lambda 2 "
             f"{t}/sample-dnascope_transfer.vcf.gz "
             f"{t}/sample-dnascope_nofilt.vcf.gz"
         )
@@ -619,6 +661,55 @@ class TestPangenomeDag:
         assert deps("post-lua") == ["haplen", "merge-trim-concat"]
         assert deps("model-apply") == ["post-lua"]
         assert deps("sad-lad-update") == ["model-apply"]
+
+    def test_gvcf(self, files):
+        pipeline = pangenome_pipeline(files, gvcf=True)
+        pipeline.validate_bundle()
+        dag = pipeline.build_dag()
+
+        b, t, ref = files["bundle"], files["tmp"], files["ref"]
+        out = str(files["out"])[:-7]
+        lift = out + "_mm2_deduped.cram"
+        assert str(job_named(dag, "dnascope").shell) == (
+            f"env HMGL_TABLES={b} sentieon driver --input {files['bam']} "
+            f"--input {lift} --reference {ref} --thread_count 2 "
+            f"--interval {files['bed']} --read_filter {READ_FILTER} "
+            f"--algo DNAscope --emit_mode gvcf --model {b}/dnascope.model "
+            f"--pcr_indel_model NONE --gq_bands 10-60/10 "
+            f"{t}/sample-dnascope.vcf.gz "
+            f"{REPEAT_MODEL_ARGS} {t}/sample-repeat.model"
+        )
+        post = job_named(dag, "post-lua")
+        assert str(post.shell) == (
+            f"sentieon driver --reference {ref} --thread_count 2 "
+            f"--interval {files['bed']} --algo Lua {b}/ultima.model "
+            f"--repeat-model {t}/sample-repeat.model "
+            f"--hap-table {t}/haplen.tsv.gz --lambda 2 "
+            f"{t}/sample-dnascope_transfer.vcf.gz "
+            f"{t}/sample-dnascope_nofilt.vcf.gz"
+        )
+        apply_job = job_named(dag, "model-apply")
+        assert str(apply_job.shell) == (
+            f"sentieon driver --reference {ref} --thread_count 2 "
+            f"--algo DNAModelApply --model {b}/dnascope.model "
+            f"--vcf {t}/sample-dnascope_nofilt.vcf.gz "
+            f"{t}/sample-snv_apply.g.vcf.gz"
+        )
+        update = job_named(dag, "sad-lad-update")
+        assert (
+            f"--input_vcf {t}/sample-snv_apply.g.vcf.gz "
+            f"--output_vcf {out}.g.vcf.gz "
+        ) in str(update.shell)
+        typer = job_named(dag, "gvcftyper")
+        assert str(typer.shell) == (
+            f"sentieon driver --reference {ref} --thread_count 2 "
+            f"--interval {files['bed']} --algo GVCFtyper "
+            f"--vcf {out}.g.vcf.gz {files['out']}"
+        )
+        assert dep_names(dag, post) == ["haplen", "merge-trim-concat"]
+        assert dep_names(dag, apply_job) == ["post-lua"]
+        assert dep_names(dag, update) == ["model-apply"]
+        assert dep_names(dag, typer) == ["sad-lad-update"]
 
     def test_thread_reservations(self, files):
         dag = pangenome_pipeline(files, cores=8).build_dag()
@@ -734,9 +825,10 @@ class TestPangenomeValidation:
             pipeline.validate_bundle, pipeline.logger, "different pipeline"
         )
 
-    def test_gvcf_is_refused(self, files):
+    def test_gvcf_is_accepted(self, files):
         pipeline = pangenome_pipeline(files, gvcf=True)
-        exits_with(pipeline.validate_bundle, pipeline.logger, "`--gvcf`")
+        pipeline.validate_bundle()
+        pipeline.logger.error.assert_not_called()
 
     def test_without_a_bed(self, files):
         pipeline = pangenome_pipeline(files, bed=None)
@@ -864,12 +956,23 @@ class TestTransferApplyPost:
         assert str(result.post_job.shell) == (
             f"sentieon driver --reference {tmp_path}/ref.fa --thread_count 4 "
             f"--algo Lua {tmp_path}/ultima.model --repeat-model "
-            f"{tmp_path}/repeat.model --lambda 2 --nofilt "
+            f"{tmp_path}/repeat.model --lambda 2 "
             f"{tmp_path}/raw.vcf.gz {tmp_path}/nofilt.vcf.gz"
         )
         assert dag.waiting_jobs[result.post_job] == {upstream}
         assert result.terminal == {result.post_job}
         assert result.output == tmp_path / "nofilt.vcf.gz"
+
+    def test_post_lua_has_no_nofilt(self, tmp_path):
+        dag = DAG()
+        result = TransferApplyStage(
+            ctx=make_ctx(tmp_path),
+            raw_vcf=tmp_path / "raw.vcf.gz",
+            post=self.post_spec(tmp_path, hap_table=tmp_path / "t.tsv.gz"),
+        ).add_to(dag, [self.upstream(dag, tmp_path)])
+
+        assert result.post_job is not None
+        assert "--nofilt" not in str(result.post_job.shell).split()
 
     def test_transfer_post_and_apply(self, tmp_path):
         dag = DAG()
@@ -907,7 +1010,7 @@ class TestTransferApplyPost:
             f"--interval {tmp_path}/calls.bed --interval_padding 10 "
             f"--algo Lua {tmp_path}/ultima.model --repeat-model "
             f"{tmp_path}/repeat.model --hap-table {tmp_path}/haplen.tsv.gz "
-            f"--lambda 2 --nofilt {tmp_path}/transfer.vcf.gz "
+            f"--lambda 2 {tmp_path}/transfer.vcf.gz "
             f"{tmp_path}/nofilt.vcf.gz"
         ) in str(post.shell)
         assert dag.waiting_jobs[post] == {

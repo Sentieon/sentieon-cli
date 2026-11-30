@@ -413,7 +413,6 @@ class SentieonPangenome(BasePangenome):
             validate_ultima_pe(
                 self.logger,
                 bundle_members,
-                gvcf=self.gvcf,
                 bed=self.bed,
                 skip_version_check=self.skip_version_check,
             )

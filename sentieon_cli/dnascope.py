@@ -434,7 +434,6 @@ class DNAscopePipeline(BasePipeline):
         validate_ultima_pe(
             self.logger,
             ar_load(str(bundle)),
-            gvcf=self.gvcf,
             bed=self.bed,
             skip_version_check=self.skip_version_check,
         )

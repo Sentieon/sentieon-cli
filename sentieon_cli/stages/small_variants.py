@@ -301,7 +301,7 @@ class TransferApplyStage(Stage):
         ]
         if self.post.hap_table is not None:
             args.extend(["--hap-table", self.post.hap_table])
-        args.extend(["--lambda", "2", "--nofilt", in_vcf, self.post.out_vcf])
+        args.extend(["--lambda", "2", in_vcf, self.post.out_vcf])
         return driver_job(
             self.ctx,
             [LuaScript(self.post.script, args)],
