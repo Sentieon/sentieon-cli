@@ -739,10 +739,8 @@ def cmd_samtools_fastq_minimap2(
     """Re-align an input BAM/CRAM/uBAM/uCRAM file with minimap2"""
 
     # `input_ref` decodes the input file, which may use a different
-    # reference from the alignment target
-    ref_cmd: List[str] = []
-    if input_ref:
-        ref_cmd = ["--reference", str(input_ref)]
+    # reference from the alignment target; it defaults to `reference`
+    ref_cmd = ["--reference", str(input_ref or reference)]
     cmd_list = [
         Command(
             "samtools",
@@ -826,10 +824,8 @@ def cmd_samtools_fastq_bwa(
 ) -> Pipeline:
     """Re-align an input BAM/CRAM/uBAM/uCRAM file with bwa"""
     # `input_ref` decodes the input file, which may use a different
-    # reference from the alignment target
-    ref_cmd: List[str] = []
-    if input_ref:
-        ref_cmd = ["--reference", str(input_ref)]
+    # reference from the alignment target; it defaults to `reference`
+    ref_cmd = ["--reference", str(input_ref or reference)]
 
     if collate:
         collate_cmd = Command(

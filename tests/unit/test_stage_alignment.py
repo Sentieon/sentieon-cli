@@ -174,6 +174,22 @@ class TestBwaRealignStage:
         assert "samtools collate" in shell
         assert f"--reference {tmp_path}/decode.fa" in shell
 
+    def test_collate_without_input_ref(self, tmp_path, rg_lines):
+        """The run's reference decodes the input without `input_ref`"""
+        result = self.make(
+            tmp_path, inputs=[tmp_path / "in0.cram"], collate=True
+        ).build()
+
+        shell = str(result.jobs[0].shell)
+        assert f"samtools collate --reference {tmp_path}/ref.fa" in shell
+
+    def test_fastq_without_input_ref(self, tmp_path, rg_lines):
+        """The run's reference decodes the input without `input_ref`"""
+        result = self.make(tmp_path, inputs=[tmp_path / "in0.cram"]).build()
+
+        shell = str(result.jobs[0].shell)
+        assert f"samtools fastq --reference {tmp_path}/ref.fa" in shell
+
     def test_build_inserts_nothing(self, tmp_path, rg_lines):
         dag = DAG()
         self.make(tmp_path).build()
@@ -318,6 +334,14 @@ class TestMinimap2RealignStage:
 
         assert result.outputs == [tmp_path / "output_mm2_sorted_0.bam"]
         assert f"--reference {tmp_path}/lr_ref.fa" in str(result.jobs[0].shell)
+
+    def test_no_input_ref_decodes_with_reference(self, tmp_path, rg_lines):
+        """The run's reference decodes the input without `input_ref`"""
+        result = self.make(tmp_path).build()
+
+        assert f"samtools fastq --reference {tmp_path}/ref.fa" in str(
+            result.jobs[0].shell
+        )
 
 
 class TestMinimap2FastqStage:

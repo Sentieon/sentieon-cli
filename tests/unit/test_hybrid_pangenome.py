@@ -997,6 +997,51 @@ class TestHybridPangenome:
 
         cmd_str = str(self._get_job(all_jobs, "kmc").shell)
         assert f"samtools fasta --reference {self.mock_ref}" in cmd_str
+        cmd_str = str(self._get_job(all_jobs, "bam-realign-0").shell)
+        assert f"samtools fastq --reference {self.mock_ref}" in cmd_str
+        assert str(self.mock_lr_ref) not in cmd_str
+
+    def _validate_to_input_checks(self, pipeline):
+        """Run `validate()` through the long-read input checks, stopping at
+        the read-group collection that follows them"""
+
+        class _Stop(Exception):
+            pass
+
+        for name in (
+            "validate_ref",
+            "resolve_pangenome_reference",
+            "load_pop_vcf_header",
+            "validate_bundle",
+            "validate_output_vcf",
+            "validate_sr_inputs",
+            "validate_bwa_index",
+        ):
+            setattr(pipeline, name, MagicMock())
+        pipeline.collect_readgroups = MagicMock(side_effect=_Stop)
+        with pytest.raises(_Stop):
+            pipeline.validate()
+
+    def test_validate_cram_realign_without_input_ref_does_not_warn(self):
+        """CRAM input with `--lr_align_input` and no `--lr_input_ref` is
+        decoded with the `--reference`, so validation does not warn"""
+        pipeline = self.create_lr_realign_pipeline()
+        pipeline.lr_input_ref = None
+        pipeline.lr_aln = [self.mock_dir / "longreads.cram"]
+        self._validate_to_input_checks(pipeline)
+
+        pipeline.logger.warning.assert_not_called()
+
+    def test_validate_input_ref_without_realign_warns(self):
+        """`--lr_input_ref` without `--lr_align_input` is ignored"""
+        pipeline = self.create_pipeline()
+        pipeline.lr_input_ref = self.mock_lr_ref
+        self._validate_to_input_checks(pipeline)
+
+        warnings = [
+            str(c.args[0]) for c in pipeline.logger.warning.call_args_list
+        ]
+        assert any("only used with" in w for w in warnings)
 
     def test_aligned_sr_with_lr_realign(self):
         """Aligned short reads combine with realigned long reads"""

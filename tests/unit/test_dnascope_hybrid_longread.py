@@ -127,6 +127,25 @@ class TestDNAscopeHybridLongRead:
 
         assert "-T RG,MM" in str(jobs["bam-realign-0"].shell)
 
+    def test_input_ref_decodes_the_long_reads(self):
+        """`--lr_input_ref` decodes the long-read input"""
+        pipeline = self.create_pipeline()
+        _dag, jobs = self.build_dag(pipeline)
+
+        cmd_str = str(jobs["bam-realign-0"].shell)
+        assert f"samtools fastq --reference {self.mock_input_ref}" in cmd_str
+        assert f"{self.mock_ref} /dev/stdin" in cmd_str
+
+    def test_reference_decodes_without_input_ref(self):
+        """Without `--lr_input_ref`, the `--reference` decodes the input"""
+        pipeline = self.create_pipeline()
+        pipeline.lr_input_ref = None
+        _dag, jobs = self.build_dag(pipeline)
+
+        cmd_str = str(jobs["bam-realign-0"].shell)
+        assert f"samtools fastq --reference {self.mock_ref}" in cmd_str
+        assert str(self.mock_input_ref) not in cmd_str
+
     def test_long_read_jobs_wait_for_realignment(self):
         """mosdepth and LongReadSV read the realigned long reads"""
         pipeline = self.create_pipeline()

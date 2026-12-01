@@ -47,13 +47,20 @@ class TestSamtoolsFastqMinimap2:
         assert f"samtools fastq --reference {INPUT_REF}" in cmd_str
         assert f"samtools fastq --reference {REFERENCE}" not in cmd_str
         # The target reference is still used for alignment and sorting
+        assert f"{MODEL_BUNDLE}/minimap2.model {REFERENCE} /dev/stdin" in (
+            cmd_str
+        )
         assert f"--reference {REFERENCE}" in cmd_str
 
-    def test_no_input_ref(self):
-        """No `--reference` is passed to samtools without `input_ref`"""
+    def test_no_input_ref_decodes_with_reference(self):
+        """Without `input_ref`, the target reference decodes the input"""
         cmd_str = self.build()
-        assert "--reference" not in cmd_str.split("sentieon minimap2")[0]
-        assert "samtools fastq -@ 4" in cmd_str
+        samtools_part = cmd_str.split("sentieon minimap2")[0]
+        assert f"samtools fastq --reference {REFERENCE} -@ 4" in samtools_part
+        assert samtools_part.count("--reference") == 1
+        assert f"{MODEL_BUNDLE}/minimap2.model {REFERENCE} /dev/stdin" in (
+            cmd_str
+        )
 
     def test_default_minimap2_model(self):
         """The minimap2 model defaults to the bundle's minimap2.model"""
@@ -116,7 +123,11 @@ class TestSamtoolsFastqBwa:
         """`input_ref` decodes the input file read by samtools fastq"""
         cmd_str = self.build(input_ref=INPUT_REF)
         assert f"samtools fastq --reference {INPUT_REF}" in cmd_str
+        assert f"samtools fastq --reference {REFERENCE}" not in cmd_str
         assert "samtools collate" not in cmd_str
+        # The target reference is still used for alignment and sorting
+        assert f"-K 20000000 {REFERENCE} /dev/stdin" in cmd_str
+        assert f"--reference {REFERENCE} -o {OUT_ALN}" in cmd_str
 
     def test_input_ref_with_collate(self):
         """`input_ref` decodes the input file read by samtools collate"""
@@ -124,12 +135,26 @@ class TestSamtoolsFastqBwa:
         assert f"samtools collate --reference {INPUT_REF}" in cmd_str
         # The fastq stage reads the collated stream, not the input file
         assert f"samtools fastq --reference {INPUT_REF}" not in cmd_str
+        assert f"-K 20000000 {REFERENCE} /dev/stdin" in cmd_str
 
-    def test_no_input_ref(self):
-        """No `--reference` is passed to samtools without `input_ref`"""
+    def test_no_input_ref_decodes_with_reference(self):
+        """Without `input_ref`, the target reference decodes the input"""
         cmd_str = self.build()
-        assert "--reference" not in cmd_str.split("sentieon bwa")[0]
-        assert "samtools fastq -@ 4" in cmd_str
+        samtools_part = cmd_str.split("sentieon bwa")[0]
+        assert f"samtools fastq --reference {REFERENCE} -@ 4" in samtools_part
+        assert samtools_part.count("--reference") == 1
+        assert f"-K 20000000 {REFERENCE} /dev/stdin" in cmd_str
+
+    def test_no_input_ref_with_collate_decodes_with_reference(self):
+        """Without `input_ref`, samtools collate decodes with the target"""
+        cmd_str = self.build(collate=True)
+        samtools_part = cmd_str.split("sentieon bwa")[0]
+        assert f"samtools collate --reference {REFERENCE} -@ 4" in (
+            samtools_part
+        )
+        # The fastq stage reads the collated stream, not the input file
+        assert "samtools fastq -@ 4 -T RG -" in samtools_part
+        assert samtools_part.count("--reference") == 1
 
     def test_bwa_model_and_header(self):
         """bwa uses the bundle model and the readgroup header file"""

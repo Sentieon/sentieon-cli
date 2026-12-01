@@ -147,7 +147,9 @@ class HybridPangenome(BasePangenome):
             "lr_input_ref": {
                 "help": (
                     "A reference FASTA used to decode the `--lr_aln` input "
-                    "files. Only used with `--lr_align_input`."
+                    "files. Defaults to the `--reference` FASTA. Supply it "
+                    "when the input was written against a different "
+                    "reference. Only used with `--lr_align_input`."
                 ),
                 "type": path_arg(exists=True, is_file=True),
             },
@@ -265,12 +267,6 @@ class HybridPangenome(BasePangenome):
                 "The `--lr_input_ref` argument is only used with "
                 "`--lr_align_input` and will be ignored"
             )
-        if self.lr_align_input and not self.lr_input_ref:
-            if any(str(aln).endswith(".cram") for aln in self.lr_aln):
-                self.logger.warning(
-                    "CRAM input may fail to decode without the "
-                    "`--lr_input_ref` argument"
-                )
 
         if self.r1_fastq:
             self.validate_bwa_index()

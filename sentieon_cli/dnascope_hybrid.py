@@ -235,8 +235,10 @@ class DNAscopeHybridPipeline(BasePipeline):
             },
             "lr_input_ref": {
                 "help": (
-                    "Used to decode the input long-read alignment file. "
-                    "Required if the input file is in the CRAM/uCRAM formats."
+                    "A reference FASTA used to decode the `--lr_aln` input "
+                    "files. Defaults to the `--reference` FASTA. Supply it "
+                    "when the input was written against a different "
+                    "reference. Only used with `--lr_align_input`."
                 ),
                 "type": path_arg(exists=True, is_file=True),
             },
