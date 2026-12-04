@@ -598,7 +598,12 @@ class SentieonPangenome(BasePangenome):
                     threads=self.cores,
                     linear_bam=linear_bam if self.single_cram else None,
                     qname_suffix=None if self.single_cram else "-PG",
-                    collate=not self.single_end(),
+                    # Paired reads grouped by name: single-CRAM and UltimaPE
+                    collate=not self.single_end()
+                    and (
+                        self.single_cram
+                        or self.tech.upper() == ULTIMA_PE_PLATFORM
+                    ),
                 ),
                 "extract-kmc",
                 self.cores,

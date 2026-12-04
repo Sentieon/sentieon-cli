@@ -1207,8 +1207,8 @@ def cmd_extract_kmc(
     """Extract reads from aligned input and count k-mers across all reads.
 
     With ``linear_bam``, pgutil extract writes the reads it does not
-    extract to that BAM, and with ``collate`` the reads are first grouped
-    by name. Single-end reads have no mates to group.
+    extract to that BAM. With ``collate``, the reads are first grouped by
+    name. Single-end reads have no mates to group.
     """
     driver_cmd, extract_cmd = _readwriter_extract_cmds(
         input_aln,
@@ -1231,7 +1231,7 @@ def cmd_extract_kmc(
         str(output_prefix),
         str(tmp_dir),
     )
-    if linear_bam and collate:
+    if collate:
         collate_cmd = cmd_collate_sam(
             tmp_dir.joinpath("extract-collate"), threads
         )

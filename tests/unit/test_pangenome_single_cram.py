@@ -371,15 +371,14 @@ class TestCommandStrings:
                 linear_bam=pathlib.Path(linear_bam) if linear_bam else None,
             )
         )
+        assert (
+            " | samtools collate -f -O --output-fmt SAM -@ 8 - "
+            "tmp/extract-collate | sentieon pgutil extract " in cmd
+        )
         if linear_bam:
-            assert (
-                " | samtools collate -f -O --output-fmt SAM -@ 8 - "
-                "tmp/extract-collate | sentieon pgutil extract " in cmd
-            )
             assert "-b linear.bam -o ext.fq.gz -a -" in cmd
         else:
-            assert "samtools collate" not in cmd and " -b " not in cmd
-            assert "rw.bam | sentieon pgutil extract" in cmd
+            assert " -b " not in cmd
         assert " -S -PG " in cmd
 
     def test_extract_kmc_without_collate_or_suffix(self):
