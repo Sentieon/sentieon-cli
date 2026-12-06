@@ -440,6 +440,55 @@ class TestBwaExtractStage:
         for job in result.jobs:
             assert str(job.shell).count("-K 10000000") == 2
 
+    def test_paired_end_reads_both_files(self, tmp_path):
+        cmd = str(self.make(tmp_path).build().jobs[0].shell)
+
+        assert (
+            f"{tmp_path}/ref.fa '<(gzip -dc {tmp_path}/r1.fq.gz)' "
+            f"'<(gzip -dc {tmp_path}/r2.fq.gz)' | sentieon pgutil extract"
+        ) in cmd
+        assert " -p " not in cmd
+
+    def test_single_end(self, tmp_path):
+        """No R2 files: bwa reads the R1 files alone"""
+        result = self.make(tmp_path, r2_fastq=[]).build()
+
+        assert [j.name for j in result.jobs] == ["bwa-extract"]
+        cmd = str(result.jobs[0].shell)
+        assert (
+            f"{tmp_path}/ref.fa '<(gzip -dc {tmp_path}/r1.fq.gz)' "
+            "| sentieon pgutil extract"
+        ) in cmd
+        assert cmd.count("gzip -dc") == 1
+        assert " -p " not in cmd
+
+    def test_split_lanes_interleave_the_pairs(self, tmp_path):
+        result = self.make(tmp_path, numa_nodes=["0-47", "48-95"]).build()
+
+        for j, job in enumerate(result.jobs):
+            cmd = str(job.shell)
+            assert f"-K 10000000 -p {tmp_path}/ref.fa " in cmd
+            assert f"sentieon fqidx extract -F {j}/2 -K 10000000 " in cmd
+            assert cmd.count("gzip -dc") == 2
+
+    def test_single_end_split_lanes(self, tmp_path):
+        """Each lane takes its share of the reads, without bwa's `-p`"""
+        result = self.make(
+            tmp_path, r2_fastq=[], numa_nodes=["0-47", "48-95"]
+        ).build()
+
+        assert [j.name for j in result.jobs] == [
+            "bwa-extract-0",
+            "bwa-extract-1",
+        ]
+        for j, job in enumerate(result.jobs):
+            cmd = str(job.shell)
+            assert f"-K 10000000 {tmp_path}/ref.fa " in cmd
+            assert " -p " not in cmd
+            assert f"sentieon fqidx extract -F {j}/2 -K 10000000 " in cmd
+            assert cmd.count("gzip -dc") == 1
+            assert "r2.fq.gz" not in cmd
+
 
 class TestReadWriterStage:
     """`sentieon driver --algo ReadWriter` merges and extracts"""

@@ -180,6 +180,11 @@ class SentieonPangenome(BasePangenome):
         "Ultima and AXELIOS model bundles."
     )
 
+    params["r2_fastq"]["help"] = (
+        "Sample R2 fastq files, one for every R1 file. Omit with single-end "
+        "reads."
+    )
+
     positionals = BasePangenome.positionals
 
     def __init__(self) -> None:
@@ -430,10 +435,13 @@ class SentieonPangenome(BasePangenome):
             self.check_pop_vcf_id(bundle_vcf_id)
 
     def validate_fastq_rg(self) -> None:
-        if len(self.r1_fastq) != len(self.r2_fastq):
+        # Paired-end reads have an R2 file for every R1 file; single-end
+        # reads have no R2 files. A mix of the two is not supported.
+        if self.r2_fastq and len(self.r1_fastq) != len(self.r2_fastq):
             self.logger.error(
                 "The number of input `--r1_fastq` files does not equal the "
-                "number of `--r2_fastq` files"
+                "number of `--r2_fastq` files. Supply an R2 file for every "
+                "R1 file, or no `--r2_fastq` files with single-end reads."
             )
             sys.exit(2)
 
@@ -441,11 +449,44 @@ class SentieonPangenome(BasePangenome):
             self.readgroup and len(self.r1_fastq) < 1
         ):
             self.logger.error(
-                "`--r1_fastq`, `--r2_fastq`, and `--readgroup` are required "
-                "with fastq input. `--readgroup` cannot be used with bam/cram "
-                "input."
+                "`--r1_fastq` and `--readgroup` are required with fastq "
+                "input, and `--r2_fastq` with paired-end reads. `--readgroup` "
+                "cannot be used with bam/cram input."
             )
             sys.exit(2)
+
+        self.validate_fastq_layout()
+
+    def validate_fastq_layout(self) -> None:
+        """Check the fastq read layout against the model bundle's platform"""
+        if not self.r1_fastq:
+            return
+
+        platform = self.tech.upper()
+        if self.r2_fastq:
+            if self.single_end():
+                self.logger.error(
+                    "The model bundle is for single-end %s reads. "
+                    "`--r2_fastq` cannot be used with it.",
+                    platform,
+                )
+                sys.exit(2)
+            return
+
+        if platform == ULTIMA_PE_PLATFORM:
+            self.logger.error(
+                "The model bundle is for paired-end UltimaPE reads. "
+                "`--r2_fastq` is required with it."
+            )
+            sys.exit(2)
+        if not self.single_end():
+            self.logger.warning(
+                "Single-end fastq input with a model bundle for the %s "
+                "platform. Its models are expected to be used with "
+                "paired-end reads.",
+                platform,
+            )
+        self.logger.info("Processing the fastq input as single-end reads")
 
     def collect_readgroups(self) -> None:
         """Collect readgroup tags"""

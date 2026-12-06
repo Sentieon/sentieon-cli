@@ -1429,21 +1429,14 @@ def cmd_bwa_extract(
     With ``split`` ("j/n") the job aligns one share of the read pairs, read
     interleaved through `fqidx extract` with the same -K, so the batches and
     the alignments match an unsplit run; ``numa`` pins it with `taskset`.
+
+    An empty ``fastq2`` aligns ``fastq1`` as single-end reads.
     """
-    fq1_cmd = Pipeline(
-        Command(
-            unzip,
-            "-dc",
-            *[str(x) for x in fastq1],
-        )
-    )
-    fq2_cmd = Pipeline(
-        Command(
-            unzip,
-            "-dc",
-            *[str(x) for x in fastq2],
-        )
-    )
+    paired = bool(fastq2)
+    fq_inputs = [
+        InputProcSub(Pipeline(Command(unzip, "-dc", *[str(x) for x in fq])))
+        for fq in ([fastq1, fastq2] if paired else [fastq1])
+    ]
 
     pin = ["taskset", "-c", numa] if numa else []
     if split:
@@ -1458,14 +1451,13 @@ def cmd_bwa_extract(
                         split,
                         "-K",
                         bwa_k,
-                        InputProcSub(fq1_cmd),
-                        InputProcSub(fq2_cmd),
+                        *fq_inputs,
                     )
                 )
             )
         ]
     else:
-        reads = [InputProcSub(fq1_cmd), InputProcSub(fq2_cmd)]
+        reads = fq_inputs
 
     bwa_cmd = Command(
         *pin,
@@ -1480,7 +1472,8 @@ def cmd_bwa_extract(
         str(bwa_model),
         "-K",
         bwa_k,
-        *(["-p"] if split else []),
+        # `fqidx extract` interleaves the read pairs
+        *(["-p"] if split and paired else []),
         str(reference),
         *reads,
     )

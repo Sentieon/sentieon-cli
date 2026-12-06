@@ -15,6 +15,7 @@ sys.path.insert(
     0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 )
 
+from sentieon_cli.base_pangenome import BasePangenome
 from sentieon_cli.sentieon_pangenome import SentieonPangenome
 from sentieon_cli.util import SampleSex
 from sentieon_cli.dag import DAG
@@ -425,6 +426,153 @@ class TestSentieonPangenome:
     def test_pcr_free_help_names_axelios(self):
         help_text = SentieonPangenome.params["pcr_free"]["help"]
         assert "Ultima and AXELIOS" in help_text
+
+    def fastq_rg_pipeline(self, tech, n_r1=1, n_r2=0):
+        """A fastq-input pipeline ready for `validate_fastq_rg`"""
+        pipeline = self.create_fastq_pipeline()
+        pipeline.tech = tech
+        pipeline.readgroup = "@RG\\tID:rg1\\tSM:sample1"
+        pipeline.r1_fastq = [
+            self.mock_dir / f"lane{i}_R1.fastq.gz" for i in range(n_r1)
+        ]
+        pipeline.r2_fastq = [
+            self.mock_dir / f"lane{i}_R2.fastq.gz" for i in range(n_r2)
+        ]
+        return pipeline
+
+    @pytest.mark.parametrize(
+        "tech", ["Ultima", "ULTIMA", "Axelios", "AXELIOS"]
+    )
+    @pytest.mark.parametrize("n_r1", [1, 3])
+    def test_single_end_fastq_is_accepted(self, tech, n_r1):
+        """No `--r2_fastq` with a single-end model bundle"""
+        pipeline = self.fastq_rg_pipeline(tech, n_r1=n_r1)
+        pipeline.validate_fastq_rg()
+
+        pipeline.logger.error.assert_not_called()
+        pipeline.logger.warning.assert_not_called()
+        pipeline.logger.info.assert_called_once_with(
+            "Processing the fastq input as single-end reads"
+        )
+
+    @pytest.mark.parametrize("tech", ["Illumina", "Element", "UltimaPE"])
+    def test_paired_end_fastq_is_accepted(self, tech):
+        pipeline = self.fastq_rg_pipeline(tech, n_r1=2, n_r2=2)
+        pipeline.validate_fastq_rg()
+
+        pipeline.logger.error.assert_not_called()
+        pipeline.logger.warning.assert_not_called()
+        pipeline.logger.info.assert_not_called()
+
+    def test_single_end_fastq_warns_with_a_paired_end_bundle(self):
+        pipeline = self.fastq_rg_pipeline("Illumina")
+        pipeline.validate_fastq_rg()
+
+        pipeline.logger.error.assert_not_called()
+        args = pipeline.logger.warning.call_args.args
+        assert "Single-end fastq input with a model bundle for the %s" in (
+            args[0]
+        )
+        assert args[1] == "ILLUMINA"
+
+    @pytest.mark.parametrize("tech", ["UltimaPE", "ULTIMAPE"])
+    def test_single_end_fastq_exits_with_ultima_pe(self, tech):
+        pipeline = self.fastq_rg_pipeline(tech)
+        with pytest.raises(SystemExit) as exc:
+            pipeline.validate_fastq_rg()
+
+        assert exc.value.code == 2
+        message = pipeline.logger.error.call_args.args[0]
+        assert "`--r2_fastq` is required" in message
+
+    @pytest.mark.parametrize("tech", ["Ultima", "Axelios", "AXELIOS"])
+    def test_r2_fastq_exits_with_a_single_end_bundle(self, tech):
+        pipeline = self.fastq_rg_pipeline(tech, n_r2=1)
+        with pytest.raises(SystemExit) as exc:
+            pipeline.validate_fastq_rg()
+
+        assert exc.value.code == 2
+        args = pipeline.logger.error.call_args.args
+        assert "`--r2_fastq` cannot be used" in args[0]
+        assert args[1] == tech.upper()
+
+    @pytest.mark.parametrize(
+        "tech, n_r1, n_r2",
+        [
+            # Mixed single-end and paired-end files
+            ("Illumina", 2, 1),
+            ("Illumina", 1, 2),
+            ("AXELIOS", 2, 1),
+            # R2 files alone
+            ("Illumina", 0, 1),
+        ],
+    )
+    def test_unequal_fastq_counts_exit(self, tech, n_r1, n_r2):
+        pipeline = self.fastq_rg_pipeline(tech, n_r1=n_r1, n_r2=n_r2)
+        with pytest.raises(SystemExit) as exc:
+            pipeline.validate_fastq_rg()
+
+        assert exc.value.code == 2
+        message = pipeline.logger.error.call_args.args[0]
+        assert "does not equal the number of `--r2_fastq` files" in message
+
+    def test_single_end_fastq_needs_a_readgroup(self):
+        pipeline = self.fastq_rg_pipeline("AXELIOS")
+        pipeline.readgroup = None
+        with pytest.raises(SystemExit) as exc:
+            pipeline.validate_fastq_rg()
+
+        assert exc.value.code == 2
+
+    def test_fastq_layout_is_not_checked_with_bam_input(self):
+        pipeline = self.create_pipeline()
+        pipeline.tech = "Illumina"
+        pipeline.validate_fastq_rg()
+
+        pipeline.logger.error.assert_not_called()
+        pipeline.logger.warning.assert_not_called()
+
+    def test_r2_fastq_help_names_single_end(self):
+        help_text = SentieonPangenome.params["r2_fastq"]["help"]
+        assert "single-end" in help_text
+        # The hybrid pangenome pipeline still needs both files
+        base_help = BasePangenome.params["r2_fastq"]["help"]
+        assert "single-end" not in base_help
+
+    def single_end_fastq_pipeline(self, tech="AXELIOS"):
+        pipeline = self.create_fastq_pipeline()
+        pipeline.r2_fastq = []
+        pipeline.tech = tech
+        return pipeline
+
+    @pytest.mark.parametrize("single_cram", [False, True])
+    def test_single_end_fastq_dag(self, single_cram):
+        """Single-end fastq builds the jobs paired-end fastq does"""
+        paired = self.create_fastq_pipeline()
+        paired.single_cram = single_cram
+        paired_names, _ = self._get_all_job_names(paired.build_dag())
+
+        pipeline = self.single_end_fastq_pipeline()
+        pipeline.single_cram = single_cram
+        names, all_jobs = self._get_all_job_names(pipeline.build_dag())
+
+        assert names == paired_names
+        bwa = next(j for j in all_jobs if j.name == "bwa-extract")
+        cmd = str(bwa.shell)
+        r1 = pipeline.r1_fastq[0]
+        # One fastq input (read with gzip or igzip), then pgutil extract
+        assert cmd.count("-dc ") == 1
+        assert f"gzip -dc {r1})' | sentieon pgutil extract" in cmd
+        assert "R2" not in cmd and " -p " not in cmd
+
+    def test_single_end_fastq_kmc_counts_r1_only(self):
+        pipeline = self.single_end_fastq_pipeline()
+        pipeline.dry_run = False
+        kmer_prefix = self.mock_dir / "sample.fq"
+        pipeline.build_kmc_job(kmer_prefix, 0)
+
+        paths = (self.mock_dir / "sample.fq.paths").read_text()
+        assert paths == f"{pipeline.r1_fastq[0]}\n"
 
     def test_other_platforms_keep_the_pcr_indel_model(self):
         pipeline = self.validated_pipeline("Illumina")

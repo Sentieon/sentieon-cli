@@ -355,7 +355,96 @@ class TestNumaLanes(SingleCramBase):
         )
 
 
+class TestSingleEndFastq(SingleCramBase):
+    """Fastq input without `--r2_fastq`"""
+
+    def single_end_pipeline(self, **overrides):
+        return self.fastq_pipeline(r2_fastq=[], tech="AXELIOS", **overrides)
+
+    def test_jobs_match_paired_end(self):
+        paired = self.names(self.fastq_pipeline().build_dag())
+        assert self.names(self.single_end_pipeline().build_dag()) == paired
+
+    def test_bwa_extract_reads_r1_only(self):
+        pipeline = self.single_end_pipeline()
+        cmd = str(self.job(pipeline.build_dag(), "bwa-extract").shell)
+        assert cmd.count("-dc ") == 1
+        assert f"-dc {pipeline.r1_fastq[0]})' | sentieon pgutil" in cmd
+        assert " -p " not in cmd
+        # The extracted reads keep their names
+        assert " -S " not in cmd and "-PG" not in cmd
+
+    def test_one_dedup_over_both_alignments(self):
+        dag = self.single_end_pipeline().build_dag()
+        cmd = str(self.job(dag, "dedup").shell)
+        for bam in ("sample-bwa.bam", "sample-mm2.bam"):
+            assert f"--input {self.tmp}/{bam}" in cmd
+        assert str(self.out_aln) in cmd
+
+    def test_numa_lanes(self):
+        pipeline = self.single_end_pipeline(cores=192)
+        with patch(
+            "sentieon_cli.util.find_numa_nodes", return_value=TWO_NODES
+        ):
+            pipeline.configure()
+        assert pipeline.numa_nodes == LANES
+        dag = pipeline.build_dag()
+        for j in range(4):
+            cmd = str(self.job(dag, f"bwa-extract-{j}").shell)
+            assert f"fqidx extract -F {j}/4 -K 10000000 " in cmd
+            assert cmd.count("-dc ") == 1
+            assert " -p " not in cmd
+            assert self.deps(dag, self.job(dag, f"mm2-lift-{j}")) >= {
+                f"bwa-extract-{j}"
+            }
+
+
 class TestCommandStrings:
+    @pytest.mark.parametrize(
+        "split, numa, expected",
+        [
+            (
+                None,
+                None,
+                "sentieon bwa mem -R '@RG\\tID:rg1\\tSM:s1' -t 8 "
+                "-x bwa.model -K 10000000 ref.fa "
+                "'<(gzip -dc r1a.fq.gz r1b.fq.gz)' | "
+                "sentieon pgutil extract -t 8 -m extract.model "
+                "-O fastq_compression=1 -b bwa.bam -o ext.fq.gz",
+            ),
+            (
+                "1/2",
+                "48-95",
+                "taskset -c 48-95 sentieon bwa mem -R '@RG\\tID:rg1\\tSM:s1' "
+                "-t 8 -x bwa.model -K 10000000 ref.fa "
+                "'<(sentieon fqidx extract -F 1/2 -K 10000000 "
+                "'\"'\"'<(gzip -dc r1a.fq.gz r1b.fq.gz)'\"'\"')' | "
+                "taskset -c 48-95 sentieon pgutil extract -t 8 "
+                "-m extract.model -O fastq_compression=1 -b bwa.bam "
+                "-o ext.fq.gz",
+            ),
+        ],
+    )
+    def test_bwa_extract_single_end(self, split, numa, expected):
+        cmd = str(
+            cmds.cmd_bwa_extract(
+                pathlib.Path("bwa.bam"),
+                pathlib.Path("ext.fq.gz"),
+                pathlib.Path("ref.fa"),
+                [pathlib.Path("r1a.fq.gz"), pathlib.Path("r1b.fq.gz")],
+                [],
+                "@RG\\tID:rg1\\tSM:s1",
+                pathlib.Path("extract.model"),
+                pathlib.Path("bwa.model"),
+                threads=8,
+                bwa_k="10000000",
+                numa=numa,
+                split=split,
+                qname_suffix=None,
+            )
+        )
+        assert cmd == expected
+
     @pytest.mark.parametrize("linear_bam", [None, "linear.bam"])
     def test_extract_kmc_linear_bam(self, linear_bam):
         cmd = str(

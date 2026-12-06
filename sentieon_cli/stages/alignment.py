@@ -396,7 +396,8 @@ class BwaExtractStage(AlignmentStage):
     pipeline needs, in a single pass.
 
     ``readgroup`` is the rendered `@RG` string; the pangenome pipelines
-    derive it differently from the input readgroup.
+    derive it differently from the input readgroup. An empty ``r2_fastq``
+    aligns ``r1_fastq`` as single-end reads.
     """
 
     output_bam: pathlib.Path
