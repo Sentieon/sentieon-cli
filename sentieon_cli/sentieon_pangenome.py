@@ -609,7 +609,8 @@ class SentieonPangenome(BasePangenome):
             bwa_jobs = []
             vg_with_bwa = False
             # The single-CRAM flow calls on the reads that are not
-            # realigned in place of the full input
+            # realigned in place of the full input. The linear BAM holds
+            # every input record of those reads, flagged ones included.
             dnascope_bams = (
                 [linear_bam]
                 if self.single_cram
@@ -639,6 +640,7 @@ class SentieonPangenome(BasePangenome):
                     threads=self.cores,
                     linear_bam=linear_bam if self.single_cram else None,
                     qname_suffix=None if self.single_cram else "-PG",
+                    keep_flagged=self.single_cram,
                     # Paired reads grouped by name: single-CRAM and UltimaPE
                     collate=not self.single_end()
                     and (
@@ -815,7 +817,9 @@ class SentieonPangenome(BasePangenome):
         # Single-CRAM flow with BAM/CRAM input, which is assumed to be
         # deduplicated already: ReadWriter merges the linear and lifted
         # alignments into the output, left-aligning the lifted reads'
-        # indels. It rides along with the calling pass unless that pass is
+        # indels. The input's duplicate, QC-fail, supplementary, and
+        # secondary records of the reads that are not realigned keep their
+        # flags. It rides along with the calling pass unless that pass is
         # limited to the BED intervals or filters reads the output keeps.
         readwriter_with_calling = False
         if self.single_cram and not self.r1_fastq:

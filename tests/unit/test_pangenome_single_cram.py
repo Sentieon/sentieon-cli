@@ -116,15 +116,16 @@ class TestBundleDetection(SingleCramBase):
 
 
 class TestBamInput(SingleCramBase):
-    def test_extract_reads_collated_sam(self):
+    def test_extract_reads_collated_bam(self):
         pipeline = self.bam_pipeline()
         dag = pipeline.build_dag()
         cmd = str(self.job(dag, "extract-kmc").shell)
         rw, collate, extract, kmc = cmd.split(" | ")
         assert "--algo ReadWriter" in rw
-        assert "--output_flag_filter 0xf00:0" in rw
+        # Every record reaches pgutil extract, grouped with its read
+        assert "--output_flag_filter" not in rw
         assert collate == (
-            f"samtools collate -f -O --output-fmt SAM -@ {pipeline.cores} - "
+            f"samtools collate -u -O -@ {pipeline.cores} - "
             f"{self.tmp}/extract-collate"
         )
         assert extract.startswith("sentieon pgutil extract")
@@ -142,13 +143,16 @@ class TestBamInput(SingleCramBase):
     @pytest.mark.parametrize(
         "tech", ["Ultima", "ULTIMA", "Axelios", "AXELIOS"]
     )
-    def test_single_end_reads_are_not_collated(self, tech):
+    def test_single_end_reads_are_collated(self, tech):
+        """A supplementary record must follow its primary record, or
+        pgutil extract drops it"""
         pipeline = self.bam_pipeline(tech=tech)
         dag = pipeline.build_dag()
         cmd = str(self.job(dag, "extract-kmc").shell)
-        assert "samtools collate" not in cmd
-        rw, extract, kmc = cmd.split(" | ")
+        rw, collate, extract, kmc = cmd.split(" | ")
         assert rw.endswith(f"{self.tmp}/extract-kmc-rw.bam")
+        assert "--output_flag_filter" not in rw
+        assert collate.startswith("samtools collate -u -O ")
         assert extract.startswith("sentieon pgutil extract")
         assert f"-b {self.tmp}/sample-linear.bam" in extract
         assert " -S " not in extract
@@ -156,7 +160,17 @@ class TestBamInput(SingleCramBase):
     @pytest.mark.parametrize("tech", ["Illumina", "Element", "UltimaPE"])
     def test_paired_end_reads_are_collated(self, tech):
         dag = self.bam_pipeline(tech=tech).build_dag()
-        assert "samtools collate" in str(self.job(dag, "extract-kmc").shell)
+        cmd = str(self.job(dag, "extract-kmc").shell)
+        assert "samtools collate -u -O " in cmd
+        assert "--output_flag_filter" not in cmd
+
+    @pytest.mark.parametrize("tech", ["Illumina", "UltimaPE", "Ultima"])
+    def test_default_flow_filters_flagged_reads(self, tech):
+        pipeline = self.base.create_pipeline()
+        pipeline.tech = tech
+        cmd = str(self.job(pipeline.build_dag(), "extract-kmc").shell)
+        assert "--output_flag_filter 0xf00:0" in cmd
+        assert "samtools collate -u -O " not in cmd
 
     def test_axelios_has_no_read_filter(self):
         """AXELIOS data needs no UltimaReadFilter, so ReadWriter rides
@@ -461,7 +475,7 @@ class TestCommandStrings:
             )
         )
         assert (
-            " | samtools collate -f -O --output-fmt SAM -@ 8 - "
+            " | samtools collate -f -u -O -@ 8 - "
             "tmp/extract-collate | sentieon pgutil extract " in cmd
         )
         if linear_bam:
@@ -491,6 +505,30 @@ class TestCommandStrings:
             "rw.bam | sentieon pgutil extract -t 8 -T tp,t0 -m extract.model "
             "-O fastq_compression=1 -b linear.bam -o ext.fq.gz -a - | kmc "
         ) in cmd
+
+    @pytest.mark.parametrize("collate", [True, False])
+    def test_extract_kmc_keep_flagged(self, collate):
+        cmd = str(
+            cmds.cmd_extract_kmc(
+                pathlib.Path("kmers"),
+                pathlib.Path("ext.fq.gz"),
+                [pathlib.Path("in.cram")],
+                pathlib.Path("ref.fa"),
+                pathlib.Path("extract.model"),
+                pathlib.Path("tmp"),
+                pathlib.Path("rw.bam"),
+                threads=8,
+                linear_bam=pathlib.Path("linear.bam"),
+                qname_suffix=None,
+                collate=collate,
+                keep_flagged=True,
+            )
+        )
+        assert "--output_flag_filter" not in cmd
+        assert (
+            "rw.bam | samtools collate -u -O -@ 8 - "
+            "tmp/extract-collate | sentieon pgutil extract " in cmd
+        )
 
     @pytest.mark.parametrize("suffix", ["-PG", None])
     def test_bwa_extract_suffix(self, suffix):

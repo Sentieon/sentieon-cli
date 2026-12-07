@@ -1118,18 +1118,25 @@ def _readwriter_extract_cmds(
     threads: int = 1,
     linear_bam: Optional[pathlib.Path] = None,
     qname_suffix: Optional[str] = "-PG",
+    keep_flagged: bool = False,
 ) -> Tuple[Command, Command]:
     """Read an aligned input once, writing the extracted reads to a fastq
     file and the full read stream to stdout.
 
     `rw_bam` must already be a symlink to /dev/stdout; ReadWriter writes to
     it, which resolves to the driver's stdout (= the pipe to pgutil
-    extract). Duplicate, secondary, and supplementary reads are excluded
-    with `--output_flag_filter 0xf00:0`.
+    extract). Duplicate, secondary, supplementary, and QC-fail reads are
+    excluded with `--output_flag_filter 0xf00:0`, unless ``keep_flagged``.
 
     With ``linear_bam``, pgutil extract also writes the reads it does not
     extract to that BAM, which it sorts by coordinate. Its input must then
-    be grouped by read name (see `cmd_collate_sam`).
+    be grouped by read name (see `cmd_collate_bam`).
+
+    With ``keep_flagged``, every record reaches pgutil extract. It does not
+    extract duplicate or QC-fail reads, and it keeps the supplementary and
+    secondary records of the reads it does not extract, if they are
+    grouped with their primary record. It drops those of the reads it
+    extracts, and those with no primary record in the input.
 
     ``qname_suffix`` is added to the names of the extracted reads; None
     keeps their names.
@@ -1143,7 +1150,7 @@ def _readwriter_extract_cmds(
         ReadWriter(
             rw_bam,
             bam_compression=1,
-            output_flag_filter="0xf00:0",
+            output_flag_filter=None if keep_flagged else "0xf00:0",
         )
     )
     driver_cmd = Command(*driver.build_cmd())
@@ -1170,20 +1177,23 @@ def _readwriter_extract_cmds(
     return driver_cmd, extract_cmd
 
 
-def cmd_collate_sam(tmp_prefix: pathlib.Path, threads: int = 1) -> Command:
-    """Group a read stream by read name, from stdin to SAM on stdout.
+def cmd_collate_bam(
+    tmp_prefix: pathlib.Path, threads: int = 1, fast: bool = True
+) -> Command:
+    """Group a read stream by read name, from stdin to uncompressed BAM on
+    stdout.
 
     Fast mode (`-f`) handles primary alignments only, as ReadWriter's
-    `--output_flag_filter 0xf00:0` leaves. pgutil extract reads the SAM:
-    with BAM input, its `-b` output can drop one mate of a pair.
+    `--output_flag_filter 0xf00:0` leaves: it drops the other records.
+    pgutil extract reads the grouped stream: with ungrouped input, its `-b`
+    output can drop one mate of a pair.
     """
     return Command(
         "samtools",
         "collate",
-        "-f",
+        *(["-f"] if fast else []),
+        "-u",
         "-O",
-        "--output-fmt",
-        "SAM",
         "-@",
         str(threads),
         "-",
@@ -1203,12 +1213,19 @@ def cmd_extract_kmc(
     linear_bam: Optional[pathlib.Path] = None,
     qname_suffix: Optional[str] = "-PG",
     collate: bool = True,
+    keep_flagged: bool = False,
 ) -> Pipeline:
     """Extract reads from aligned input and count k-mers across all reads.
 
     With ``linear_bam``, pgutil extract writes the reads it does not
     extract to that BAM. With ``collate``, the reads are first grouped by
     name. Single-end reads have no mates to group.
+
+    With ``keep_flagged``, every input record reaches pgutil extract and
+    kmc, as every read in a fastq file does (see
+    `_readwriter_extract_cmds`). The reads are then always grouped by name,
+    with every record of a read: pgutil extract drops supplementary and
+    secondary records that do not follow their primary record.
     """
     driver_cmd, extract_cmd = _readwriter_extract_cmds(
         input_aln,
@@ -1219,6 +1236,7 @@ def cmd_extract_kmc(
         threads,
         linear_bam=linear_bam,
         qname_suffix=qname_suffix,
+        keep_flagged=keep_flagged,
     )
     kmc_cmd = Command(
         "kmc",
@@ -1231,9 +1249,11 @@ def cmd_extract_kmc(
         str(output_prefix),
         str(tmp_dir),
     )
-    if collate:
-        collate_cmd = cmd_collate_sam(
-            tmp_dir.joinpath("extract-collate"), threads
+    if collate or keep_flagged:
+        collate_cmd = cmd_collate_bam(
+            tmp_dir.joinpath("extract-collate"),
+            threads,
+            fast=not keep_flagged,
         )
         return Pipeline(driver_cmd, collate_cmd, extract_cmd, kmc_cmd)
     return Pipeline(driver_cmd, extract_cmd, kmc_cmd)
