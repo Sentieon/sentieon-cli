@@ -173,6 +173,9 @@ class TestBwaRealignStage:
         shell = str(result.jobs[0].shell)
         assert "samtools collate" in shell
         assert f"--reference {tmp_path}/decode.fa" in shell
+        # Not fast mode; temporary files in the run's temporary directory
+        assert f"-O -u -T {tmp_path}/bam-align-collate-0 " in shell
+        assert "collate -f" not in shell
 
     def test_collate_without_input_ref(self, tmp_path, rg_lines):
         """The run's reference decodes the input without `input_ref`"""

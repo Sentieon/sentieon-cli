@@ -164,13 +164,20 @@ class TestBamInput(SingleCramBase):
         assert "samtools collate -u -O " in cmd
         assert "--output_flag_filter" not in cmd
 
-    @pytest.mark.parametrize("tech", ["Illumina", "UltimaPE", "Ultima"])
-    def test_default_flow_filters_flagged_reads(self, tech):
+    @pytest.mark.parametrize(
+        "tech,collated",
+        [("Illumina", False), ("UltimaPE", True), ("Ultima", False)],
+    )
+    def test_default_flow_filters_flagged_reads(self, tech, collated):
+        """The two-CRAM flow drops the flagged reads ahead of pgutil
+        extract; UltimaPE reads are grouped by name, without fast mode,
+        which drops the reads without the PAIRED flag"""
         pipeline = self.base.create_pipeline()
         pipeline.tech = tech
         cmd = str(self.job(pipeline.build_dag(), "extract-kmc").shell)
         assert "--output_flag_filter 0xf00:0" in cmd
-        assert "samtools collate -u -O " not in cmd
+        assert ("samtools collate -u -O " in cmd) == collated
+        assert "collate -f" not in cmd
 
     def test_axelios_has_no_read_filter(self):
         """AXELIOS data needs no UltimaReadFilter, so ReadWriter rides
@@ -475,7 +482,7 @@ class TestCommandStrings:
             )
         )
         assert (
-            " | samtools collate -f -u -O -@ 8 - "
+            " | samtools collate -u -O -@ 8 - "
             "tmp/extract-collate | sentieon pgutil extract " in cmd
         )
         if linear_bam:

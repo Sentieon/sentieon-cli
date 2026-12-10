@@ -156,6 +156,18 @@ class TestSamtoolsFastqBwa:
         assert "samtools fastq -@ 4 -T RG -" in samtools_part
         assert samtools_part.count("--reference") == 1
 
+    def test_collate_keeps_unpaired_reads(self):
+        """Fast mode (`-f`) drops the reads without the PAIRED flag"""
+        cmd_str = self.build(collate=True)
+        assert f"-@ 4 -O -u {INPUT_ALN} |" in cmd_str
+        assert " -f " not in cmd_str.split("sentieon bwa")[0]
+
+    def test_collate_prefix(self):
+        """The temporary files of samtools collate go to `collate_prefix`"""
+        prefix = pathlib.Path("/tmp/run/bam-align-collate-0")
+        cmd_str = self.build(collate=True, collate_prefix=prefix)
+        assert f"-@ 4 -O -u -T {prefix} {INPUT_ALN} |" in cmd_str
+
     def test_bwa_model_and_header(self):
         """bwa uses the bundle model and the readgroup header file"""
         cmd_str = self.build()

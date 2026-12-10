@@ -821,8 +821,15 @@ def cmd_samtools_fastq_bwa(
     bwa_k: str = "20000000",
     fastq_taglist: str = "RG",
     util_sort_args: str = "",
+    collate_prefix: Optional[pathlib.Path] = None,
 ) -> Pipeline:
-    """Re-align an input BAM/CRAM/uBAM/uCRAM file with bwa"""
+    """Re-align an input BAM/CRAM/uBAM/uCRAM file with bwa
+
+    With ``collate``, `samtools collate` groups the reads by name first.
+    It is not run in fast mode (`-f`), which drops the reads without the
+    PAIRED flag; it writes temporary files, about the size of the input,
+    to ``collate_prefix``.NNNN.bam (by default, in $TMPDIR).
+    """
     # `input_ref` decodes the input file, which may use a different
     # reference from the alignment target; it defaults to `reference`
     ref_cmd = ["--reference", str(input_ref or reference)]
@@ -836,7 +843,7 @@ def cmd_samtools_fastq_bwa(
             str(cores),
             "-O",
             "-u",
-            "-f",
+            *(["-T", str(collate_prefix)] if collate_prefix else []),
             str(input_aln),
         )
         fastq_cmd = Command(
@@ -1177,21 +1184,20 @@ def _readwriter_extract_cmds(
     return driver_cmd, extract_cmd
 
 
-def cmd_collate_bam(
-    tmp_prefix: pathlib.Path, threads: int = 1, fast: bool = True
-) -> Command:
+def cmd_collate_bam(tmp_prefix: pathlib.Path, threads: int = 1) -> Command:
     """Group a read stream by read name, from stdin to uncompressed BAM on
     stdout.
 
-    Fast mode (`-f`) handles primary alignments only, as ReadWriter's
-    `--output_flag_filter 0xf00:0` leaves: it drops the other records.
     pgutil extract reads the grouped stream: with ungrouped input, its `-b`
-    output can drop one mate of a pair.
+    output can drop one mate of a pair. Fast mode (`-f`) is not used: it
+    drops supplementary and secondary records and the reads without the
+    PAIRED flag, such as the unmapped single reads of paired-end Ultima
+    CRAMs. The temporary files, about the size of the input, are written
+    to ``tmp_prefix``.NNNN.bam.
     """
     return Command(
         "samtools",
         "collate",
-        *(["-f"] if fast else []),
         "-u",
         "-O",
         "-@",
@@ -1251,9 +1257,7 @@ def cmd_extract_kmc(
     )
     if collate or keep_flagged:
         collate_cmd = cmd_collate_bam(
-            tmp_dir.joinpath("extract-collate"),
-            threads,
-            fast=not keep_flagged,
+            tmp_dir.joinpath("extract-collate"), threads
         )
         return Pipeline(driver_cmd, collate_cmd, extract_cmd, kmc_cmd)
     return Pipeline(driver_cmd, extract_cmd, kmc_cmd)

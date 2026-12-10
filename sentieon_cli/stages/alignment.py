@@ -159,6 +159,9 @@ class BwaRealignStage(AlignmentStage):
                         bwa_args=self.bwa_args,
                         bwa_k=self.bwa_k,
                         util_sort_args=util_sort_args,
+                        collate_prefix=self.ctx.tmp_dir.joinpath(
+                            f"bam-align-collate-{i}"
+                        ),
                     ),
                     f"bam-align-{i}",
                     self.ctx.cores,
