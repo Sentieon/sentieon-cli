@@ -35,6 +35,7 @@ from .stages.cnv import PangenomeCNVResult, PangenomeCNVStage
 from .stages.expansion import ExpansionHunterResult, ExpansionHunterStage
 from .stages.metrics import MetricsPaths
 from .stages.segdup import SegdupResult, SegdupStage
+from .stages.small_variants import PCR_INDEL_MODEL_PARAM
 from .stages.t1k import (
     DEFAULT_T1K_HLA_LOCUS,
     DEFAULT_T1K_KIR_LOCUS,
@@ -42,8 +43,10 @@ from .stages.t1k import (
     T1KResult,
     T1KStage,
 )
+from .stages.ultima_pe import SINGLE_END_PLATFORMS, ULTIMA_PLATFORM
 from .util import (
     VcfHeaderError,
+    check_expansion_hunter_read_mode,
     path_arg,
     read_vcf_header,
     require_versions,
@@ -120,7 +123,10 @@ class BasePangenome(BasePipeline):
                 "type": int,
             },
             "pcr_free": {
-                "help": "Use arguments for PCR-free data processing",
+                "help": (
+                    "Use arguments for PCR-free data processing. Set "
+                    "automatically with Ultima model bundles."
+                ),
                 "action": "store_true",
             },
             "par_bed": {
@@ -210,6 +216,7 @@ class BasePangenome(BasePipeline):
             "pangenome_contig_prefix": {
                 "help": argparse.SUPPRESS,
             },
+            "pcr_indel_model": PCR_INDEL_MODEL_PARAM,
             "skip_contig_checks": {
                 "help": argparse.SUPPRESS,
                 "action": "store_true",
@@ -234,6 +241,7 @@ class BasePangenome(BasePipeline):
         self.dbsnp: Optional[pathlib.Path] = None
         self.kmer_memory = 30
         self.pcr_free = False
+        self.pcr_indel_model: Optional[str] = None
         self.par_bed: Optional[pathlib.Path] = None
         self.segdup_caller: Optional[List[str]] = None
         self.expansion_catalog: Optional[pathlib.Path] = None
@@ -725,6 +733,24 @@ class BasePangenome(BasePipeline):
                 ).add_to(dag, deps)
             )
         return results
+
+    def validate_expansion_platform(self, platform: str) -> None:
+        """Exit if single-end data (Ultima, AXELIOS) lacks Sentieon's
+        ExpansionHunter"""
+        # `UltimaPE` is paired-end, which Illumina's release also handles
+        platform = platform.upper()
+        if self.skip_version_check or platform not in SINGLE_END_PLATFORMS:
+            return
+        if not check_expansion_hunter_read_mode():
+            self.logger.error(
+                "`--expansion_catalog` with single-end %s data requires "
+                "Sentieon's ExpansionHunter "
+                "(https://github.com/Sentieon/ExpansionHunter). The "
+                "`ExpansionHunter` on the PATH does not have its "
+                "`--read-mode` option.",
+                "Ultima" if platform == ULTIMA_PLATFORM else platform,
+            )
+            sys.exit(2)
 
     def add_expansion(
         self,

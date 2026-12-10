@@ -49,12 +49,15 @@ from .stages.small_variants import (
     DNAscopeStage,
     TransferApplyStage,
     TransferSpec,
+    dnascope_pcr_indel_model,
 )
 from .stages.sv import LongReadSVStage
 from .stages.transfer import TransferConfig
+from .stages.ultima_pe import ULTIMA_PLATFORMS
 from .util import (
     __version__,
     check_kmc_patch,
+    default_pcr_free,
     executable_version,
     parse_rg_line,
     path_arg,
@@ -144,7 +147,9 @@ class HybridPangenome(BasePangenome):
             "lr_input_ref": {
                 "help": (
                     "A reference FASTA used to decode the `--lr_aln` input "
-                    "files. Only used with `--lr_align_input`."
+                    "files. Defaults to the `--reference` FASTA. Supply it "
+                    "when the input was written against a different "
+                    "reference. Only used with `--lr_align_input`."
                 ),
                 "type": path_arg(exists=True, is_file=True),
             },
@@ -200,6 +205,7 @@ class HybridPangenome(BasePangenome):
         self.readgroup: Optional[str] = None
         self.bed: Optional[pathlib.Path] = None
         self.call_cnvs = False
+        self.shortread_platform = ""
         self.lr_align_input = False
         self.lr_input_ref: Optional[pathlib.Path] = None
         self.rgsm: Optional[str] = None
@@ -261,12 +267,6 @@ class HybridPangenome(BasePangenome):
                 "The `--lr_input_ref` argument is only used with "
                 "`--lr_align_input` and will be ignored"
             )
-        if self.lr_align_input and not self.lr_input_ref:
-            if any(str(aln).endswith(".cram") for aln in self.lr_aln):
-                self.logger.warning(
-                    "CRAM input may fail to decode without the "
-                    "`--lr_input_ref` argument"
-                )
 
         if self.r1_fastq:
             self.validate_bwa_index()
@@ -346,6 +346,7 @@ class HybridPangenome(BasePangenome):
             sys.exit(2)
 
         require_versions(EXPANSION_MIN_VERSIONS, skip=self.skip_version_check)
+        self.validate_expansion_platform(self.shortread_platform)
 
     def validate_cnv(self) -> None:
         """Validate the arguments used for sex-aware CNV calling"""
@@ -427,6 +428,7 @@ class HybridPangenome(BasePangenome):
         if isinstance(bundle_info_bytes, list):
             bundle_info_bytes = b"{}"
         bundle_info = json.loads(bundle_info_bytes.decode())
+        self.shortread_platform = bundle_info.get("shortReadPlatform") or ""
 
         req_version_s = bundle_info.get("minScriptVersion")
         if req_version_s:
@@ -443,6 +445,14 @@ class HybridPangenome(BasePangenome):
         if bundle_pipeline and bundle_pipeline != "Hybrid pangenome":
             self.logger.error("The model bundle is for a different pipeline.")
             sys.exit(2)
+        self.pcr_free = default_pcr_free(
+            self.logger,
+            self.shortread_platform,
+            pcr_free=self.pcr_free,
+            pcr_indel_model=self.pcr_indel_model,
+            skip_small_variants=self.skip_small_variants,
+            pcr_free_platforms=ULTIMA_PLATFORMS,
+        )
 
         bundle_members = set(ar_load(str(self.model_bundle)))
 
@@ -949,7 +959,9 @@ class HybridPangenome(BasePangenome):
             return dag
 
         model = bundle.joinpath("dnascope.model")
-        pcr_indel_model = "NONE" if self.pcr_free else "CONSERVATIVE"
+        pcr_indel_model = dnascope_pcr_indel_model(
+            self.pcr_free, self.pcr_indel_model
+        )
         call = DNAscopeStage(
             ctx=ctx,
             algos=[

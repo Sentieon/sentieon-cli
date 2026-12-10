@@ -233,6 +233,76 @@ class TestPopVcfDag:
         assert out_gvcf in str(apply_job.shell)
         assert dep_names(dag, job_named(dag, "gvcftyper")) == ["model-apply"]
 
+    def test_bam_input_skips_duplicate_marking_by_default(self, files):
+        dag = build(make_pipeline(files))
+
+        names = [job.name for job in all_jobs(dag)]
+        assert "locuscollector" not in names
+        assert "dedup" not in names
+        assert "metrics" in names
+        dnascope = job_named(dag, "dnascope")
+        assert f"--input {files['bam']}" in str(dnascope.shell)
+        assert not dag.waiting_jobs.get(dnascope)
+
+    def test_bam_input_marks_duplicates_on_request(self, files):
+        dag = build(make_pipeline(files, duplicate_marking="markdup"))
+
+        dedup = job_named(dag, "dedup")
+        assert dep_names(dag, dedup) == ["locuscollector"]
+        assert dep_names(dag, job_named(dag, "dnascope")) == ["dedup"]
+
+    def test_consensus_marks_duplicates_of_bam_input(self, files):
+        dag = build(make_pipeline(files, consensus=True))
+
+        shell = str(job_named(dag, "locuscollector").shell)
+        assert "--algo LocusCollector --consensus" in shell
+
+    @pytest.mark.parametrize(
+        "overrides, expected",
+        [
+            ({"sample_input": ["x.bam"]}, "none"),
+            ({"sample_input": ["x.bam"], "consensus": True}, "markdup"),
+            ({"sample_input": ["x.bam"], "align": True}, "markdup"),
+            ({"sample_input": ["x.bam"], "collate_align": True}, "markdup"),
+            ({"r1_fastq": ["r1.fq"]}, "markdup"),
+            ({"sample_input": ["x.bam"], "r1_fastq": ["r1.fq"]}, "markdup"),
+        ],
+    )
+    def test_default_duplicate_marking(self, overrides, expected):
+        pipeline = DNAscopePipeline()
+        pipeline.logger = MagicMock()
+        for key, value in overrides.items():
+            setattr(pipeline, key, value)
+
+        pipeline.resolve_duplicate_marking()
+
+        assert pipeline.duplicate_marking == expected
+
+    @pytest.mark.parametrize("value", ["markdup", "rmdup", "none"])
+    def test_explicit_duplicate_marking_wins(self, value):
+        pipeline = DNAscopePipeline()
+        pipeline.logger = MagicMock()
+        pipeline.sample_input = [pathlib.Path("x.bam")]
+        pipeline.r1_fastq = [pathlib.Path("r1.fq")]
+        pipeline.consensus = True
+        pipeline.duplicate_marking = value
+
+        pipeline.resolve_duplicate_marking()
+
+        assert pipeline.duplicate_marking == value
+
+    def test_gq_bands_default(self, files):
+        dag = build(make_pipeline(files, gvcf=True))
+        assert "--gq_bands 10-60/10" in str(job_named(dag, "dnascope").shell)
+
+    def test_gq_bands_override(self, files):
+        dag = build(make_pipeline(files, gvcf=True, gq_bands="1-60/5,99"))
+        assert "--gq_bands 1-60/5,99" in str(job_named(dag, "dnascope").shell)
+
+    def test_gq_bands_only_with_gvcf(self, files):
+        dag = build(make_pipeline(files))
+        assert "--gq_bands" not in str(job_named(dag, "dnascope").shell)
+
     def test_gvcftyper_annotates_dbsnp(self, files):
         dbsnp = files["tmp_dir"] / "dbsnp.vcf.gz"
         dag = build(make_pipeline(files, gvcf=True, dbsnp=dbsnp))
@@ -245,6 +315,64 @@ class TestPopVcfDag:
         dag = build(make_pipeline(files, skip_small_variants=True))
         names = [job.name for job in all_jobs(dag)]
         assert not any(n.startswith("merge-trim") for n in names)
+
+
+class TestUltimaPcrFree:
+    """An Ultima bundle sets --pcr_free unless --pcr_indel_model is given"""
+
+    @staticmethod
+    def run(files, bundle_info, **overrides):
+        write_bundle(files["bundle"], bundle_info)
+        pipeline = make_pipeline(files, pop_vcf=None, **overrides)
+        return pipeline, build(pipeline)
+
+    @staticmethod
+    def warned(pipeline) -> bool:
+        return any(
+            c.args == ("`--pcr_free` is set automatically with ULTIMA input.",)
+            for c in pipeline.logger.warning.call_args_list
+        )
+
+    @pytest.mark.parametrize("key", ["platform", "shortReadPlatform"])
+    @pytest.mark.parametrize(
+        "overrides, model, warns",
+        [
+            ({}, "NONE", True),
+            ({"pcr_free": True}, "NONE", False),
+            ({"pcr_indel_model": "hostile"}, "hostile", False),
+            (
+                {"pcr_free": True, "pcr_indel_model": "hostile"},
+                "hostile",
+                False,
+            ),
+        ],
+    )
+    def test_ultima(self, files, key, overrides, model, warns):
+        pipeline, dag = self.run(files, {key: "Ultima"}, **overrides)
+
+        cmd = str(job_named(dag, "dnascope").shell)
+        assert f"--pcr_indel_model {model}" in cmd
+        assert self.warned(pipeline) is warns
+
+    def test_skip_small_variants_does_not_warn(self, files):
+        pipeline, _ = self.run(
+            files, {"platform": "Ultima"}, skip_small_variants=True
+        )
+        assert not self.warned(pipeline)
+
+    def test_other_platforms_are_unchanged(self, files):
+        pipeline, dag = self.run(files, {"platform": "Illumina"})
+
+        cmd = str(job_named(dag, "dnascope").shell)
+        assert "--pcr_indel_model CONSERVATIVE" in cmd
+        assert not self.warned(pipeline)
+
+    def test_override_applies_to_other_platforms(self, files):
+        _, dag = self.run(
+            files, {"platform": "Illumina"}, pcr_indel_model="hostile"
+        )
+        cmd = str(job_named(dag, "dnascope").shell)
+        assert "--pcr_indel_model hostile" in cmd
 
 
 class TestUltimaReadFilter:

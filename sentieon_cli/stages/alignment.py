@@ -159,6 +159,9 @@ class BwaRealignStage(AlignmentStage):
                         bwa_args=self.bwa_args,
                         bwa_k=self.bwa_k,
                         util_sort_args=util_sort_args,
+                        collate_prefix=self.ctx.tmp_dir.joinpath(
+                            f"bam-align-collate-{i}"
+                        ),
                     ),
                     f"bam-align-{i}",
                     self.ctx.cores,
@@ -396,7 +399,8 @@ class BwaExtractStage(AlignmentStage):
     pipeline needs, in a single pass.
 
     ``readgroup`` is the rendered `@RG` string; the pangenome pipelines
-    derive it differently from the input readgroup.
+    derive it differently from the input readgroup. An empty ``r2_fastq``
+    aligns ``r1_fastq`` as single-end reads.
     """
 
     output_bam: pathlib.Path
@@ -412,6 +416,8 @@ class BwaExtractStage(AlignmentStage):
     numa_nodes: List[str] = field(default_factory=list)
     # None keeps cmd_bwa_extract's default, or PANGENOME_BWA_K when split
     bwa_k: Optional[str] = None
+    # Suffix for the extracted reads' names; None keeps their names
+    qname_suffix: Optional[str] = "-PG"
 
     def lane_paths(self) -> List[Tuple[pathlib.Path, pathlib.Path]]:
         """(bam, fastq) per lane: one lane per NUMA node when there are
@@ -446,6 +452,7 @@ class BwaExtractStage(AlignmentStage):
                         **({"bwa_k": bwa_k} if bwa_k else {}),
                         numa=self.numa_nodes[j] if n > 1 else None,
                         split=f"{j}/{n}" if n > 1 else None,
+                        qname_suffix=self.qname_suffix,
                     ),
                     f"{self.name}-{j}" if n > 1 else self.name,
                     cores,

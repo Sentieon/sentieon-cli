@@ -79,7 +79,9 @@ class Reference(object):
             self.fp.seek(o)
             seq += self.fp.read(n)
             s += n
-        return seq.decode()
+        # Uppercase so that a soft-masked reference compares equal to the
+        # uppercase INDEL alleles in the case-sensitive Levenshtein matching
+        return seq.decode().upper()
 
     def __iter__(self):
         return iter(self.index.items())

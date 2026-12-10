@@ -997,6 +997,51 @@ class TestHybridPangenome:
 
         cmd_str = str(self._get_job(all_jobs, "kmc").shell)
         assert f"samtools fasta --reference {self.mock_ref}" in cmd_str
+        cmd_str = str(self._get_job(all_jobs, "bam-realign-0").shell)
+        assert f"samtools fastq --reference {self.mock_ref}" in cmd_str
+        assert str(self.mock_lr_ref) not in cmd_str
+
+    def _validate_to_input_checks(self, pipeline):
+        """Run `validate()` through the long-read input checks, stopping at
+        the read-group collection that follows them"""
+
+        class _Stop(Exception):
+            pass
+
+        for name in (
+            "validate_ref",
+            "resolve_pangenome_reference",
+            "load_pop_vcf_header",
+            "validate_bundle",
+            "validate_output_vcf",
+            "validate_sr_inputs",
+            "validate_bwa_index",
+        ):
+            setattr(pipeline, name, MagicMock())
+        pipeline.collect_readgroups = MagicMock(side_effect=_Stop)
+        with pytest.raises(_Stop):
+            pipeline.validate()
+
+    def test_validate_cram_realign_without_input_ref_does_not_warn(self):
+        """CRAM input with `--lr_align_input` and no `--lr_input_ref` is
+        decoded with the `--reference`, so validation does not warn"""
+        pipeline = self.create_lr_realign_pipeline()
+        pipeline.lr_input_ref = None
+        pipeline.lr_aln = [self.mock_dir / "longreads.cram"]
+        self._validate_to_input_checks(pipeline)
+
+        pipeline.logger.warning.assert_not_called()
+
+    def test_validate_input_ref_without_realign_warns(self):
+        """`--lr_input_ref` without `--lr_align_input` is ignored"""
+        pipeline = self.create_pipeline()
+        pipeline.lr_input_ref = self.mock_lr_ref
+        self._validate_to_input_checks(pipeline)
+
+        warnings = [
+            str(c.args[0]) for c in pipeline.logger.warning.call_args_list
+        ]
+        assert any("only used with" in w for w in warnings)
 
     def test_aligned_sr_with_lr_realign(self):
         """Aligned short reads combine with realigned long reads"""
@@ -1944,6 +1989,107 @@ class TestHybridPangenome:
         pipeline = self.bundle_pipeline(monkeypatch, members)
         pipeline.r1_fastq = []
         pipeline.validate_bundle()  # no SystemExit
+
+    def validate_expansion_with(self, monkeypatch, bundle_info, read_mode):
+        """`validate_expansion` for a bundle; ExpansionHunter's help mocked"""
+        monkeypatch.setattr(
+            "sentieon_cli.hybrid_pangenome.require_versions",
+            lambda *args, **kwargs: None,
+        )
+        monkeypatch.setattr(
+            "sentieon_cli.base_pangenome.check_expansion_hunter_read_mode",
+            lambda: read_mode,
+        )
+        self.write_bundle(self.BUNDLE_MEMBERS, bundle_info)
+        pipeline = self.create_pipeline()
+        pipeline.validate_bundle()
+        pipeline.expansion_catalog = self.mock_bed
+        pipeline.skip_version_check = False
+        pipeline.validate_expansion()
+
+    @pytest.mark.parametrize("platform", ["Ultima", "ULTIMA"])
+    def test_expansion_on_ultima_needs_sentieon_fork(
+        self, monkeypatch, platform
+    ):
+        """Single-end Ultima reads exit 2 with Illumina's ExpansionHunter"""
+        with pytest.raises(SystemExit) as exc:
+            self.validate_expansion_with(
+                monkeypatch, {"shortReadPlatform": platform}, read_mode=False
+            )
+        assert exc.value.code == 2
+
+    def bundled_pipeline(self, bundle_info, **overrides):
+        """A pipeline that has read the given bundle_info"""
+        self.write_bundle(self.BUNDLE_MEMBERS, bundle_info)
+        pipeline = self.create_pipeline()
+        pipeline.logger = MagicMock()
+        for key, value in overrides.items():
+            setattr(pipeline, key, value)
+        pipeline.validate_bundle()
+        return pipeline
+
+    @staticmethod
+    def warned(pipeline) -> bool:
+        return any(
+            c.args == ("`--pcr_free` is set automatically with Ultima input.",)
+            for c in pipeline.logger.warning.call_args_list
+        )
+
+    @pytest.mark.parametrize(
+        "overrides, model, warns",
+        [
+            ({}, "NONE", True),
+            ({"pcr_free": True}, "NONE", False),
+            ({"pcr_indel_model": "hostile"}, "hostile", False),
+            (
+                {"pcr_free": True, "pcr_indel_model": "hostile"},
+                "hostile",
+                False,
+            ),
+        ],
+    )
+    def test_ultima_pcr_free(self, overrides, model, warns):
+        """An Ultima bundle sets --pcr_free unless overridden"""
+        pipeline = self.bundled_pipeline(
+            {"shortReadPlatform": "Ultima"}, **overrides
+        )
+        _, all_jobs = self._get_all_job_names(pipeline.build_dag())
+
+        cmd_str = str(self._get_job(all_jobs, "dnascope").shell)
+        assert f"--pcr_indel_model {model}" in cmd_str
+        assert self.warned(pipeline) is warns
+
+    def test_ultima_skip_small_variants_does_not_warn(self):
+        pipeline = self.bundled_pipeline(
+            {"shortReadPlatform": "Ultima"}, skip_small_variants=True
+        )
+        assert not self.warned(pipeline)
+
+    def test_other_platforms_keep_the_pcr_indel_model(self):
+        pipeline = self.bundled_pipeline({"shortReadPlatform": "Illumina"})
+        _, all_jobs = self._get_all_job_names(pipeline.build_dag())
+
+        cmd_str = str(self._get_job(all_jobs, "dnascope").shell)
+        assert "--pcr_indel_model CONSERVATIVE" in cmd_str
+        assert not self.warned(pipeline)
+
+    def test_expansion_on_ultima_with_sentieon_fork(self, monkeypatch):
+        self.validate_expansion_with(
+            monkeypatch, {"shortReadPlatform": "Ultima"}, read_mode=True
+        )
+
+    @pytest.mark.parametrize(
+        "bundle_info",
+        [
+            {},
+            {"shortReadPlatform": "Illumina"},
+            {"shortReadPlatform": "UltimaPE"},
+        ],
+    )
+    def test_expansion_on_other_data_allows_any_build(
+        self, monkeypatch, bundle_info
+    ):
+        self.validate_expansion_with(monkeypatch, bundle_info, read_mode=False)
 
     @pytest.mark.parametrize(
         "bundle_info",

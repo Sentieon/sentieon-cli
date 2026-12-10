@@ -12,7 +12,7 @@ import sys
 import typing
 from typing import Any, Dict, List, Optional, Tuple, Union
 
-from .driver import BaseDriver, Driver, ReadWriter
+from .driver import BaseDriver, Driver, LuaScript, ReadWriter
 from .logging import get_logger
 from .shell_pipeline import Command, InputProcSub, Pipeline
 
@@ -739,10 +739,8 @@ def cmd_samtools_fastq_minimap2(
     """Re-align an input BAM/CRAM/uBAM/uCRAM file with minimap2"""
 
     # `input_ref` decodes the input file, which may use a different
-    # reference from the alignment target
-    ref_cmd: List[str] = []
-    if input_ref:
-        ref_cmd = ["--reference", str(input_ref)]
+    # reference from the alignment target; it defaults to `reference`
+    ref_cmd = ["--reference", str(input_ref or reference)]
     cmd_list = [
         Command(
             "samtools",
@@ -823,13 +821,18 @@ def cmd_samtools_fastq_bwa(
     bwa_k: str = "20000000",
     fastq_taglist: str = "RG",
     util_sort_args: str = "",
+    collate_prefix: Optional[pathlib.Path] = None,
 ) -> Pipeline:
-    """Re-align an input BAM/CRAM/uBAM/uCRAM file with bwa"""
+    """Re-align an input BAM/CRAM/uBAM/uCRAM file with bwa
+
+    With ``collate``, `samtools collate` groups the reads by name first.
+    It is not run in fast mode (`-f`), which drops the reads without the
+    PAIRED flag; it writes temporary files, about the size of the input,
+    to ``collate_prefix``.NNNN.bam (by default, in $TMPDIR).
+    """
     # `input_ref` decodes the input file, which may use a different
-    # reference from the alignment target
-    ref_cmd: List[str] = []
-    if input_ref:
-        ref_cmd = ["--reference", str(input_ref)]
+    # reference from the alignment target; it defaults to `reference`
+    ref_cmd = ["--reference", str(input_ref or reference)]
 
     if collate:
         collate_cmd = Command(
@@ -840,7 +843,7 @@ def cmd_samtools_fastq_bwa(
             str(cores),
             "-O",
             "-u",
-            "-f",
+            *(["-T", str(collate_prefix)] if collate_prefix else []),
             str(input_aln),
         )
         fastq_cmd = Command(
@@ -1090,6 +1093,10 @@ def cmd_mosdepth(
 # KMC fails when run with more than 128 threads
 KMC_MAX_THREADS = 128
 
+# Secondary and supplementary records. ReadWriter's flag filter takes
+# `mask:v1[,v2,...]`, so this lists each nonzero value under the mask.
+SECONDARY_SUPPLEMENTARY_FLAG_FILTER = "0x900:0x100,0x800,0x900"
+
 
 def cmd_kmc(
     output_prefix: pathlib.Path,
@@ -1120,14 +1127,35 @@ def _readwriter_extract_cmds(
     rw_bam: pathlib.Path,
     out_fastq: pathlib.Path,
     threads: int = 1,
+    linear_bam: Optional[pathlib.Path] = None,
+    qname_suffix: Optional[str] = "-PG",
+    output_flag_filter: Optional[str] = "0xf00:0",
+    flagged_bam: Optional[pathlib.Path] = None,
 ) -> Tuple[Command, Command]:
     """Read an aligned input once, writing the extracted reads to a fastq
     file and the full read stream to stdout.
 
     `rw_bam` must already be a symlink to /dev/stdout; ReadWriter writes to
     it, which resolves to the driver's stdout (= the pipe to pgutil
-    extract). Duplicate, secondary, and supplementary reads are excluded
-    with `--output_flag_filter 0xf00:0`.
+    extract). ReadWriter's ``output_flag_filter`` selects the records
+    that reach pgutil extract: the default, `0xf00:0`, excludes duplicate,
+    secondary, supplementary, and QC-fail records; None keeps every record.
+
+    With ``linear_bam``, pgutil extract also writes the reads it does not
+    extract to that BAM, which it sorts by coordinate. Its input must then
+    be grouped by read name (see `cmd_collate_bam`).
+
+    pgutil extract does not extract duplicate or QC-fail reads. It keeps
+    the supplementary and secondary records of the reads it does not
+    extract, if they are grouped with their primary record. It drops those
+    of the reads it extracts, and those with no primary record in the
+    input.
+
+    With ``flagged_bam``, a second ReadWriter in the same pass writes the
+    secondary and supplementary records to that BAM, in coordinate order.
+
+    ``qname_suffix`` is added to the names of the extracted reads; None
+    keeps their names.
     """
     driver = Driver(
         reference=reference,
@@ -1138,9 +1166,17 @@ def _readwriter_extract_cmds(
         ReadWriter(
             rw_bam,
             bam_compression=1,
-            output_flag_filter="0xf00:0",
+            output_flag_filter=output_flag_filter,
         )
     )
+    if flagged_bam:
+        driver.add_algo(
+            ReadWriter(
+                flagged_bam,
+                bam_compression=1,
+                output_flag_filter=SECONDARY_SUPPLEMENTARY_FLAG_FILTER,
+            )
+        )
     driver_cmd = Command(*driver.build_cmd())
 
     extract_cmd = Command(
@@ -1151,18 +1187,41 @@ def _readwriter_extract_cmds(
         str(threads),
         "-T",
         "tp,t0",
-        "-S",
-        "-PG",
+        *(["-S", qname_suffix] if qname_suffix else []),
         "-m",
         str(extract_model),
         "-O",
         "fastq_compression=1",
+        *(["-b", str(linear_bam)] if linear_bam else []),
         "-o",
         str(out_fastq),
         "-a",
         "-",
     )
     return driver_cmd, extract_cmd
+
+
+def cmd_collate_bam(tmp_prefix: pathlib.Path, threads: int = 1) -> Command:
+    """Group a read stream by read name, from stdin to uncompressed BAM on
+    stdout.
+
+    pgutil extract reads the grouped stream: with ungrouped input, its `-b`
+    output can drop one mate of a pair. Fast mode (`-f`) is not used: it
+    drops supplementary and secondary records and the reads without the
+    PAIRED flag, such as the unmapped single reads of paired-end Ultima
+    CRAMs. The temporary files, about the size of the input, are written
+    to ``tmp_prefix``.NNNN.bam.
+    """
+    return Command(
+        "samtools",
+        "collate",
+        "-u",
+        "-O",
+        "-@",
+        str(threads),
+        "-",
+        str(tmp_prefix),
+    )
 
 
 def cmd_extract_kmc(
@@ -1174,7 +1233,35 @@ def cmd_extract_kmc(
     tmp_dir: pathlib.Path,
     rw_bam: pathlib.Path,
     threads: int = 1,
+    linear_bam: Optional[pathlib.Path] = None,
+    qname_suffix: Optional[str] = "-PG",
+    collate: bool = True,
+    keep_flagged: bool = False,
+    flagged_bam: Optional[pathlib.Path] = None,
 ) -> Pipeline:
+    """Extract reads from aligned input and count k-mers across all reads.
+
+    With ``linear_bam``, pgutil extract writes the reads it does not
+    extract to that BAM. With ``collate``, the reads are first grouped by
+    name. Single-end reads have no mates to group.
+
+    Without ``keep_flagged``, duplicate, secondary, supplementary, and
+    QC-fail records do not reach pgutil extract or kmc. With
+    ``keep_flagged``, the duplicate and QC-fail reads do, as every read in
+    a fastq file does (see `_readwriter_extract_cmds`). With ``collate``
+    as well, so do the secondary and supplementary records, which the
+    collate groups with their primary record. Without ``collate``, they
+    bypass pgutil extract: grouping single-end reads by name would cost a
+    full `samtools collate` of the input. They go to ``flagged_bam`` if
+    given, and are dropped otherwise; `cmd_stale_flagged_names` and
+    `cmd_drop_stale_flagged` then remove those of the extracted reads.
+    """
+    if not keep_flagged:
+        flag_filter: Optional[str] = "0xf00:0"
+    elif collate:
+        flag_filter = None
+    else:
+        flag_filter = "0x900:0"
     driver_cmd, extract_cmd = _readwriter_extract_cmds(
         input_aln,
         reference,
@@ -1182,6 +1269,10 @@ def cmd_extract_kmc(
         rw_bam,
         out_fastq,
         threads,
+        linear_bam=linear_bam,
+        qname_suffix=qname_suffix,
+        output_flag_filter=flag_filter,
+        flagged_bam=flagged_bam,
     )
     kmc_cmd = Command(
         "kmc",
@@ -1194,7 +1285,75 @@ def cmd_extract_kmc(
         str(output_prefix),
         str(tmp_dir),
     )
+    if collate:
+        collate_cmd = cmd_collate_bam(
+            tmp_dir.joinpath("extract-collate"), threads
+        )
+        return Pipeline(driver_cmd, collate_cmd, extract_cmd, kmc_cmd)
     return Pipeline(driver_cmd, extract_cmd, kmc_cmd)
+
+
+# Names of the extracted reads that have a record in the flagged BAM: the
+# first input lists the flagged BAM's read names, the second is the fastq
+_STALE_FLAGGED_AWK = (
+    "FILENAME == ARGV[1] { flagged[$1]; next } "
+    "FNR % 4 == 1 { n = substr($1, 2); "
+    "if (n in flagged) { print n; delete flagged[n] } }"
+)
+
+
+def cmd_stale_flagged_names(
+    out_names: pathlib.Path,
+    flagged_bam: pathlib.Path,
+    extracted_fastq: pathlib.Path,
+    unzip: str = "gzip",
+) -> Pipeline:
+    """List the reads of ``flagged_bam`` that pgutil extract extracted.
+
+    Their secondary and supplementary records describe the alignment the
+    realignment replaces. The extracted reads must keep their names (no
+    qname suffix). Only the flagged BAM's names are held in memory.
+    """
+    names_cmd = Pipeline(
+        Command("samtools", "view", str(flagged_bam)),
+        Command("cut", "-f1"),
+    )
+    fastq_cmd = Pipeline(Command(unzip, "-dc", str(extracted_fastq)))
+    return Pipeline(
+        Command(
+            "awk",
+            _STALE_FLAGGED_AWK,
+            InputProcSub(names_cmd),
+            InputProcSub(fastq_cmd),
+        ),
+        file_output=out_names,
+    )
+
+
+def cmd_drop_stale_flagged(
+    out_bam: pathlib.Path,
+    flagged_bam: pathlib.Path,
+    stale_names: pathlib.Path,
+    threads: int = 1,
+) -> Pipeline:
+    """Copy ``flagged_bam`` without the records of the reads listed in
+    ``stale_names``, and index the copy."""
+    return Pipeline(
+        Command(
+            "samtools",
+            "view",
+            "--no-PG",
+            "-@",
+            str(threads),
+            "-b",
+            "-N",
+            f"^{stale_names}",
+            "--write-index",
+            "-o",
+            f"{out_bam}##idx##{out_bam}.bai",
+            str(flagged_bam),
+        )
+    )
 
 
 def cmd_vg_haplotypes(
@@ -1380,27 +1539,21 @@ def cmd_bwa_extract(
     bwa_k: str = "2000000",
     numa: Optional[str] = None,
     split: Optional[str] = None,
+    qname_suffix: Optional[str] = "-PG",
 ) -> Pipeline:
     """BWA alignment with pgutil extract
 
     With ``split`` ("j/n") the job aligns one share of the read pairs, read
     interleaved through `fqidx extract` with the same -K, so the batches and
     the alignments match an unsplit run; ``numa`` pins it with `taskset`.
+
+    An empty ``fastq2`` aligns ``fastq1`` as single-end reads.
     """
-    fq1_cmd = Pipeline(
-        Command(
-            unzip,
-            "-dc",
-            *[str(x) for x in fastq1],
-        )
-    )
-    fq2_cmd = Pipeline(
-        Command(
-            unzip,
-            "-dc",
-            *[str(x) for x in fastq2],
-        )
-    )
+    paired = bool(fastq2)
+    fq_inputs = [
+        InputProcSub(Pipeline(Command(unzip, "-dc", *[str(x) for x in fq])))
+        for fq in ([fastq1, fastq2] if paired else [fastq1])
+    ]
 
     pin = ["taskset", "-c", numa] if numa else []
     if split:
@@ -1415,14 +1568,13 @@ def cmd_bwa_extract(
                         split,
                         "-K",
                         bwa_k,
-                        InputProcSub(fq1_cmd),
-                        InputProcSub(fq2_cmd),
+                        *fq_inputs,
                     )
                 )
             )
         ]
     else:
-        reads = [InputProcSub(fq1_cmd), InputProcSub(fq2_cmd)]
+        reads = fq_inputs
 
     bwa_cmd = Command(
         *pin,
@@ -1437,7 +1589,8 @@ def cmd_bwa_extract(
         str(bwa_model),
         "-K",
         bwa_k,
-        *(["-p"] if split else []),
+        # `fqidx extract` interleaves the read pairs
+        *(["-p"] if split and paired else []),
         str(reference),
         *reads,
     )
@@ -1449,8 +1602,7 @@ def cmd_bwa_extract(
         "extract",
         "-t",
         str(threads),
-        "-S",
-        "-PG",
+        *(["-S", qname_suffix] if qname_suffix else []),
         "-m",
         str(extract_model),
         "-O",
@@ -1579,6 +1731,91 @@ def cmd_minimap2_lift(
     )
 
     return Pipeline(mm2_cmd, lift_cmd, sort_cmd)
+
+
+def cmd_samtools_faidx_regions(
+    out_fasta: pathlib.Path,
+    reference: pathlib.Path,
+    regions_file: pathlib.Path,
+) -> Pipeline:
+    """Extract the contigs listed in `regions_file`"""
+    return Pipeline(
+        Command(
+            "samtools",
+            "faidx",
+            str(reference),
+            "-r",
+            str(regions_file),
+            "-o",
+            str(out_fasta),
+        )
+    )
+
+
+def cmd_minimap2_index(
+    out_index: pathlib.Path,
+    fasta: pathlib.Path,
+    preset: str,
+    threads: int = 1,
+) -> Pipeline:
+    """Build a minimap2 index"""
+    return Pipeline(
+        Command(
+            "sentieon",
+            "minimap2",
+            "-x",
+            preset,
+            "-t",
+            str(threads),
+            "-d",
+            str(out_index),
+            str(fasta),
+        )
+    )
+
+
+def cmd_hapslice_minimap2(
+    out_bam: pathlib.Path,
+    script: pathlib.Path,
+    haplotypes: pathlib.Path,
+    index: pathlib.Path,
+    sample: str,
+    threads: int = 1,
+) -> Pipeline:
+    """Align the haplotype slices to the reference"""
+    driver = Driver(passthru=True)
+    driver.add_algo(
+        LuaScript(script, [haplotypes, "-"], entry="hapslice"),
+    )
+    mm2_cmd = Command(
+        "sentieon",
+        "minimap2",
+        "-a",
+        "-x",
+        "asm5",
+        "-O17,81",
+        "-E3,1",
+        "--secondary=no",
+        "-t",
+        str(threads),
+        "-R",
+        f"@RG\\tID:{sample}\\tSM:{sample}",
+        str(index),
+        "-",
+    )
+    sort_cmd = Command(
+        "sentieon",
+        "util",
+        "sort",
+        "-t",
+        str(threads),
+        "-i",
+        "-",
+        "--sam2bam",
+        "-o",
+        str(out_bam),
+    )
+    return Pipeline(Command(*driver.build_cmd()), mm2_cmd, sort_cmd)
 
 
 def _aln_fasta_procsubs(

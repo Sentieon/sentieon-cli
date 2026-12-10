@@ -10,7 +10,7 @@ import os
 import pathlib
 import shutil
 import sys
-from typing import Dict, List, Optional, Set
+from typing import Any, Dict, List, Optional, Set
 
 import packaging.version
 
@@ -39,13 +39,27 @@ from .stages.preprocessing import (
 )
 from .stages.small_variants import (
     ApplySpec,
+    DEFAULT_GQ_BANDS,
     DNAscopeStage,
+    GQ_BANDS_PARAM,
     GVCFtyperStage,
+    PCR_INDEL_MODEL_PARAM,
+    PostSpec,
     TransferApplyStage,
     TransferSpec,
+    dnascope_pcr_indel_model,
 )
 from .stages.transfer import TransferConfig
+from .stages.ultima_pe import (
+    ULTIMA_PE_PLATFORM,
+    ULTIMA_PE_READ_FILTER,
+    ULTIMA_PLATFORMS,
+    ultima_pe_env,
+    ultima_pe_repeat_model,
+    validate_ultima_pe,
+)
 from .util import (
+    default_pcr_free,
     library_preloaded,
     parse_rg_line,
     path_arg,
@@ -146,9 +160,12 @@ class DNAscopePipeline(BasePipeline):
                 "type": path_arg(exists=True, is_file=True),
             },
             "duplicate_marking": {
-                "help": "Options for duplicate marking.",
+                "help": (
+                    "Options for duplicate marking. (default 'none' when "
+                    "calling directly from BAM/CRAM input without "
+                    "--consensus, otherwise 'markdup')"
+                ),
                 "choices": ["markdup", "rmdup", "none"],
-                "default": "markdup",
             },
             "gvcf": {
                 "flags": ["-g", "--gvcf"],
@@ -158,10 +175,13 @@ class DNAscopePipeline(BasePipeline):
                 ),
                 "action": "store_true",
             },
+            "gq_bands": GQ_BANDS_PARAM,
             "input_ref": {
                 "help": (
-                    "Used to decode the input alignment file. Required if the "
-                    "input file is in the CRAM/uCRAM formats."
+                    "A reference FASTA used to decode the input alignment "
+                    "files. Defaults to the `--reference` FASTA. Supply it "
+                    "when the input was written against a different "
+                    "reference."
                 ),
                 "type": path_arg(exists=True, is_file=True),
             },
@@ -170,7 +190,10 @@ class DNAscopePipeline(BasePipeline):
                 "type": int,
             },
             "pcr_free": {
-                "help": "Use arguments for PCR-free data processing",
+                "help": (
+                    "Use arguments for PCR-free data processing. Set "
+                    "automatically with Ultima model bundles."
+                ),
                 "action": "store_true",
             },
             "pop_vcf": {
@@ -219,6 +242,7 @@ class DNAscopePipeline(BasePipeline):
                 "help": argparse.SUPPRESS,
                 "action": "store_true",
             },
+            "pcr_indel_model": PCR_INDEL_MODEL_PARAM,
             "skip_pop_vcf_id_check": {
                 "help": argparse.SUPPRESS,
                 "action": "store_true",
@@ -242,9 +266,11 @@ class DNAscopePipeline(BasePipeline):
         self.bed: Optional[pathlib.Path] = None
         self.interval_padding: Optional[int] = None
         self.pcr_free = False
+        self.pcr_indel_model: Optional[str] = None
         self.pop_vcf: Optional[pathlib.Path] = None
         self.gvcf = False
-        self.duplicate_marking = "markdup"
+        self.gq_bands = DEFAULT_GQ_BANDS
+        self.duplicate_marking: Optional[str] = None
         self.assay = "WGS"
         self.consensus = False
         self.skip_small_variants = False
@@ -281,6 +307,7 @@ class DNAscopePipeline(BasePipeline):
                 "and `--readgroups` arguments"
             )
             sys.exit(2)
+        self.resolve_duplicate_marking()
         self.validate_output_vcf()
         self.skip_multiqc = True if self.skip_metrics else self.skip_multiqc
 
@@ -330,6 +357,19 @@ class DNAscopePipeline(BasePipeline):
             )
         self.validate_bundle()
 
+    def resolve_duplicate_marking(self) -> None:
+        """Choose the duplicate marking default for the run's inputs"""
+        if self.duplicate_marking is not None:
+            return
+        if self.r1_fastq or self.align or self.collate_align or self.consensus:
+            self.duplicate_marking = "markdup"
+            return
+        self.duplicate_marking = "none"
+        self.logger.info(
+            "Skipping duplicate marking of the input BAM/CRAM files. Use "
+            "`--duplicate_marking markdup` to mark duplicates."
+        )
+
     def validate_bundle(self) -> None:
         """Read the bundle's platform and check the `--pop_vcf` against it"""
         bundle = self.required(self.model_bundle, "model_bundle")
@@ -344,6 +384,16 @@ class DNAscopePipeline(BasePipeline):
             or bundle_info.get("shortReadPlatform")
             or ""
         ).upper()
+        if self.tech == ULTIMA_PE_PLATFORM:
+            self.validate_ultima_pe_bundle(bundle, bundle_info)
+        self.pcr_free = default_pcr_free(
+            self.logger,
+            self.tech,
+            pcr_free=self.pcr_free,
+            pcr_indel_model=self.pcr_indel_model,
+            skip_small_variants=self.skip_small_variants,
+            pcr_free_platforms=ULTIMA_PLATFORMS,
+        )
         bundle_vcf_id = bundle_info.get("SentieonVcfID")
 
         if not bundle_vcf_id:
@@ -373,6 +423,22 @@ class DNAscopePipeline(BasePipeline):
                 pop_vcf_id,
             )
             sys.exit(2)
+
+    def validate_ultima_pe_bundle(
+        self, bundle: pathlib.Path, bundle_info: Dict[str, Any]
+    ) -> None:
+        """Check an UltimaPE model bundle"""
+        if bundle_info.get("pipeline") != "DNAscope":
+            self.logger.error("The model bundle is for a different pipeline.")
+            sys.exit(2)
+        if self.skip_small_variants:
+            return
+        validate_ultima_pe(
+            self.logger,
+            ar_load(str(bundle)),
+            bed=self.bed,
+            skip_version_check=self.skip_version_check,
+        )
 
     def configure(self) -> None:
         self.configure_alignment()
@@ -494,7 +560,9 @@ class DNAscopePipeline(BasePipeline):
             inputs=self.sample_input,
             model_bundle=bundle,
             bam_format=self.bam_format,
-            duplicate_marking=self.duplicate_marking,
+            duplicate_marking=self.required(
+                self.duplicate_marking, "duplicate_marking"
+            ),
             input_ref=self.input_ref,
             collate=self.collate_align,
             bwa_args=self.bwa_args,
@@ -523,7 +591,9 @@ class DNAscopePipeline(BasePipeline):
             model_bundle=bundle,
             numa_nodes=self.numa_nodes,
             bam_format=self.bam_format,
-            duplicate_marking=self.duplicate_marking,
+            duplicate_marking=self.required(
+                self.duplicate_marking, "duplicate_marking"
+            ),
             unzip=find_unzip(self.logger),
             bwa_args=self.bwa_args,
             bwa_k=str(self.bwa_k),
@@ -541,7 +611,9 @@ class DNAscopePipeline(BasePipeline):
         return ShortReadPreprocessingStage(
             ctx=ctx,
             inputs=sample_input,
-            duplicate_marking=self.duplicate_marking,
+            duplicate_marking=self.required(
+                self.duplicate_marking, "duplicate_marking"
+            ),
             consensus=self.consensus,
             skip_metrics=self.skip_metrics,
             assay=self.assay,
@@ -574,20 +646,28 @@ class DNAscopePipeline(BasePipeline):
         out_svs = pathlib.Path(
             str(ctx.output_vcf).replace(".vcf.gz", "_svs.vcf.gz")
         )
+        ultima_pe = self.tech == ULTIMA_PE_PLATFORM
         read_filters: List[str] = []
         if self.tech == "ULTIMA":
             read_filters.append("UltimaReadFilter")
-        pcr_indel_model = "NONE" if self.pcr_free else "CONSERVATIVE"
+        elif ultima_pe:
+            read_filters.append(ULTIMA_PE_READ_FILTER)
+        pcr_indel_model = dnascope_pcr_indel_model(
+            self.pcr_free, self.pcr_indel_model
+        )
         model = bundle.joinpath("dnascope.model")
+        repeat_model = ctx.tmp_dir.joinpath("sample-repeat.model")
 
         # Call variants with DNAscope
         emit_mode = "variant"
+        gq_bands: Optional[str] = None
         ds_out = ctx.output_vcf
         tmp_vcf = pathlib.Path(
             str(ctx.output_vcf).replace(".vcf.gz", "_tmp.vcf.gz")
         )
         if self.gvcf:
             emit_mode = "gvcf"
+            gq_bands = self.gq_bands
             ds_out = out_gvcf
             tmp_vcf = pathlib.Path(
                 str(ctx.output_vcf).replace(".vcf.gz", "_tmp.g.vcf.gz")
@@ -600,8 +680,11 @@ class DNAscopePipeline(BasePipeline):
                 emit_mode=emit_mode,
                 pcr_indel_model=pcr_indel_model,
                 model=model,
+                gq_bands=gq_bands,
             )
         ]
+        if ultima_pe:
+            algos.append(ultima_pe_repeat_model(repeat_model))
         if not self.skip_svs:
             algos.append(
                 DNAscope(
@@ -617,6 +700,7 @@ class DNAscopePipeline(BasePipeline):
             interval=self.bed,
             interval_padding=self.interval_padding,
             read_filter=read_filters,
+            env=ultima_pe_env(bundle) if ultima_pe else None,
         ).add_to(dag, upstream)
 
         # Transfer annotations from the pop_vcf, then genotype and filter
@@ -632,10 +716,21 @@ class DNAscopePipeline(BasePipeline):
                 config=TransferConfig.from_pipeline(self),
                 out_vcf=transfer_vcf,
             )
+        # UltimaPE: post.lua before DNAModelApply
+        post: Optional[PostSpec] = None
+        if ultima_pe:
+            post = PostSpec(
+                script=bundle.joinpath("ultima.model"),
+                repeat_model=repeat_model,
+                out_vcf=ctx.tmp_dir.joinpath("sample-dnascope_nofilt.vcf.gz"),
+                interval=self.bed,
+                interval_padding=self.interval_padding,
+            )
         transfer_apply = TransferApplyStage(
             ctx=ctx,
             raw_vcf=tmp_vcf,
             transfer=transfer,
+            post=post,
             apply=ApplySpec(model=model, output=ds_out),
         ).add_to(dag, call.terminal)
 
