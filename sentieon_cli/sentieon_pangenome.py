@@ -565,6 +565,11 @@ class SentieonPangenome(BasePangenome):
         # Single-CRAM flow with BAM/CRAM input: the reads pgutil extract
         # does not extract
         linear_bam = self.tmp_dir.joinpath("sample-linear.bam")
+        # Single-CRAM flow with single-end BAM/CRAM input: the secondary
+        # and supplementary records, which bypass pgutil extract, and those
+        # of them that do not belong to an extracted read
+        flagged_bam = self.tmp_dir.joinpath("sample-flagged.bam")
+        kept_flagged_bam = self.tmp_dir.joinpath("sample-flagged-kept.bam")
         if not self.r1_fastq and not self.single_cram:
             # with bam/cram input, output the realigned bam/cram
             mm2_bam = pathlib.Path(
@@ -608,14 +613,25 @@ class SentieonPangenome(BasePangenome):
             lanes = [(bwa_bam, ext_fastq)]
             bwa_jobs = []
             vg_with_bwa = False
+            # Paired reads are grouped by name before pgutil extract:
+            # single-CRAM and UltimaPE
+            collate = not self.single_end() and (
+                self.single_cram or self.tech.upper() == ULTIMA_PE_PLATFORM
+            )
+            # Single-end reads in the single-CRAM flow: the secondary and
+            # supplementary records bypass pgutil extract
+            route_flagged = self.single_cram and self.single_end()
             # The single-CRAM flow calls on the reads that are not
             # realigned in place of the full input. The linear BAM holds
-            # every input record of those reads, flagged ones included.
-            dnascope_bams = (
-                [linear_bam]
-                if self.single_cram
-                else copy.deepcopy(self.sample_input)
-            )
+            # every input record of those reads, flagged ones included;
+            # with single-end reads, the secondary and supplementary
+            # records are in their own BAM.
+            if not self.single_cram:
+                dnascope_bams = copy.deepcopy(self.sample_input)
+            elif route_flagged:
+                dnascope_bams = [linear_bam, kept_flagged_bam]
+            else:
+                dnascope_bams = [linear_bam]
             # ReadWriter cannot write to /dev/stdout directly; pre-create a
             # symlink so the driver writes to a real path that resolves to
             # its stdout (the pipe to pgutil extract).
@@ -641,12 +657,8 @@ class SentieonPangenome(BasePangenome):
                     linear_bam=linear_bam if self.single_cram else None,
                     qname_suffix=None if self.single_cram else "-PG",
                     keep_flagged=self.single_cram,
-                    # Paired reads grouped by name: single-CRAM and UltimaPE
-                    collate=not self.single_end()
-                    and (
-                        self.single_cram
-                        or self.tech.upper() == ULTIMA_PE_PLATFORM
-                    ),
+                    collate=collate,
+                    flagged_bam=flagged_bam if route_flagged else None,
                 ),
                 "extract-kmc",
                 self.cores,
@@ -654,6 +666,33 @@ class SentieonPangenome(BasePangenome):
             )
             dag.add_job(extract_kmc_job, {ln_job})
             haplotype_dependencies.add(extract_kmc_job)
+            if route_flagged:
+                # Drop the secondary and supplementary records of the
+                # extracted reads, whose realignment replaces them. These
+                # light jobs reserve no threads, so they run alongside
+                # vg haplotypes.
+                stale_names = self.tmp_dir.joinpath("sample-flagged-stale.txt")
+                stale_job = Job(
+                    cmds.cmd_stale_flagged_names(
+                        stale_names,
+                        flagged_bam,
+                        ext_fastq,
+                        unzip=find_unzip(self.logger),
+                    ),
+                    "flagged-stale-names",
+                    0,
+                    task_name="read-extraction",
+                )
+                dag.add_job(stale_job, {extract_kmc_job})
+                drop_stale_job = Job(
+                    cmds.cmd_drop_stale_flagged(
+                        kept_flagged_bam, flagged_bam, stale_names
+                    ),
+                    "flagged-drop-stale",
+                    0,
+                    task_name="read-extraction",
+                )
+                dag.add_job(drop_stale_job, {stale_job})
 
         # vg haplotypes - create a sample-specific pangenome
         # Alongside bwa, vg-haplotypes reserves no threads, as kmc does.
@@ -687,6 +726,8 @@ class SentieonPangenome(BasePangenome):
         if not self.r1_fastq and self.single_cram:
             # The extract job writes the linear BAM read downstream
             dnascope_dependencies.add(extract_kmc_job)
+            if route_flagged:
+                dnascope_dependencies.add(drop_stale_job)
         n_lanes = len(lanes)
         mm2_jobs: List[Job] = []
         mm2_bams: List[pathlib.Path] = []
@@ -815,12 +856,13 @@ class SentieonPangenome(BasePangenome):
         run_calling = not (self.skip_small_variants and not self.call_svs)
 
         # Single-CRAM flow with BAM/CRAM input, which is assumed to be
-        # deduplicated already: ReadWriter merges the linear and lifted
-        # alignments into the output, left-aligning the lifted reads'
-        # indels. The input's duplicate, QC-fail, supplementary, and
+        # deduplicated already: ReadWriter merges the linear, flagged, and
+        # lifted alignments into the output, left-aligning the lifted
+        # reads' indels. The input's duplicate, QC-fail, supplementary, and
         # secondary records of the reads that are not realigned keep their
-        # flags. It rides along with the calling pass unless that pass is
-        # limited to the BED intervals or filters reads the output keeps.
+        # flags. It rides along
+        # with the calling pass unless that pass is limited to the BED
+        # intervals or filters reads the output keeps.
         readwriter_with_calling = False
         if self.single_cram and not self.r1_fastq:
             left_align = self.mm2_left_align_filter()

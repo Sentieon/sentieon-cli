@@ -143,19 +143,71 @@ class TestBamInput(SingleCramBase):
     @pytest.mark.parametrize(
         "tech", ["Ultima", "ULTIMA", "Axelios", "AXELIOS"]
     )
-    def test_single_end_reads_are_collated(self, tech):
-        """A supplementary record must follow its primary record, or
-        pgutil extract drops it"""
+    def test_single_end_reads_are_not_collated(self, tech):
+        """Single-end reads skip the collate, which costs a pass over the
+        whole input: the secondary and supplementary records, which would
+        need it, bypass pgutil extract, and the duplicate and QC-fail
+        reads reach it"""
         pipeline = self.bam_pipeline(tech=tech)
         dag = pipeline.build_dag()
         cmd = str(self.job(dag, "extract-kmc").shell)
-        rw, collate, extract, kmc = cmd.split(" | ")
-        assert rw.endswith(f"{self.tmp}/extract-kmc-rw.bam")
-        assert "--output_flag_filter" not in rw
-        assert collate.startswith("samtools collate -u -O ")
+        rw, extract, kmc = cmd.split(" | ")
+        assert (
+            f"--output_flag_filter 0x900:0 {self.tmp}/extract-kmc-rw.bam "
+            "--algo ReadWriter --bam_compression 1 "
+            "--output_flag_filter 0x900:0x100,0x800,0x900 "
+            f"{self.tmp}/sample-flagged.bam"
+        ) in rw
+        assert rw.endswith(f"{self.tmp}/sample-flagged.bam")
+        assert "samtools collate" not in cmd
         assert extract.startswith("sentieon pgutil extract")
         assert f"-b {self.tmp}/sample-linear.bam" in extract
         assert " -S " not in extract
+
+    @pytest.mark.parametrize("tech", ["Ultima", "AXELIOS"])
+    def test_single_end_drops_stale_flagged_records(self, tech):
+        """The secondary and supplementary records of the extracted reads
+        are dropped, alongside vg haplotypes"""
+        dag = self.bam_pipeline(tech=tech).build_dag()
+        stale = self.job(dag, "flagged-stale-names")
+        drop = self.job(dag, "flagged-drop-stale")
+        assert self.deps(dag, stale) == {"extract-kmc"}
+        assert self.deps(dag, drop) == {"flagged-stale-names"}
+        assert stale.threads == 0 and drop.threads == 0
+        stale_cmd = str(stale.shell)
+        assert stale_cmd.startswith("awk ")
+        assert f"samtools view {self.tmp}/sample-flagged.bam | cut -f1" in (
+            stale_cmd
+        )
+        assert f"-dc {self.tmp}/sample-bwa.fq.gz" in stale_cmd
+        assert stale_cmd.endswith(f">'{self.tmp}/sample-flagged-stale.txt'")
+        drop_cmd = str(drop.shell)
+        assert f"-N '^{self.tmp}/sample-flagged-stale.txt'" in drop_cmd
+        assert drop_cmd.endswith(f"{self.tmp}/sample-flagged.bam")
+        assert f"{self.tmp}/sample-flagged-kept.bam##idx##" in drop_cmd
+
+    @pytest.mark.parametrize("tech", ["Ultima", "AXELIOS"])
+    def test_single_end_calling_reads_the_kept_flagged_records(self, tech):
+        dag = self.bam_pipeline(tech=tech).build_dag()
+        name = "dnascope" if tech == "AXELIOS" else "readwriter"
+        job = self.job(dag, name)
+        cmd = str(job.shell)
+        for bam in (
+            "sample-linear.bam",
+            "sample-flagged-kept.bam",
+            "sample-mm2.bam",
+        ):
+            assert f"--input {self.tmp}/{bam}" in cmd
+        assert cmd.count("--input ") == 3
+        assert f"--input {self.tmp}/sample-flagged.bam" not in cmd
+        assert "flagged-drop-stale" in self.deps(dag, job)
+
+    def test_paired_end_has_no_flagged_bam(self):
+        dag = self.bam_pipeline().build_dag()
+        names = self.names(dag)
+        assert "flagged-stale-names" not in names
+        assert "flagged-drop-stale" not in names
+        assert "sample-flagged" not in str(self.job(dag, "extract-kmc").shell)
 
     @pytest.mark.parametrize("tech", ["Illumina", "Element", "UltimaPE"])
     def test_paired_end_reads_are_collated(self, tech):
@@ -513,8 +565,17 @@ class TestCommandStrings:
             "-O fastq_compression=1 -b linear.bam -o ext.fq.gz -a - | kmc "
         ) in cmd
 
-    @pytest.mark.parametrize("collate", [True, False])
-    def test_extract_kmc_keep_flagged(self, collate):
+    @pytest.mark.parametrize(
+        "collate,rw_end",
+        [
+            (
+                True,
+                "rw.bam | samtools collate -u -O -@ 8 - tmp/extract-collate",
+            ),
+            (False, "--output_flag_filter 0x900:0 rw.bam"),
+        ],
+    )
+    def test_extract_kmc_keep_flagged(self, collate, rw_end):
         cmd = str(
             cmds.cmd_extract_kmc(
                 pathlib.Path("kmers"),
@@ -531,10 +592,64 @@ class TestCommandStrings:
                 keep_flagged=True,
             )
         )
-        assert "--output_flag_filter" not in cmd
+        assert f"{rw_end} | sentieon pgutil extract " in cmd
+        assert ("--output_flag_filter" in cmd) != collate
+        assert ("samtools collate" in cmd) == collate
+
+    def test_extract_kmc_flagged_bam(self):
+        cmd = str(
+            cmds.cmd_extract_kmc(
+                pathlib.Path("kmers"),
+                pathlib.Path("ext.fq.gz"),
+                [pathlib.Path("in.cram")],
+                pathlib.Path("ref.fa"),
+                pathlib.Path("extract.model"),
+                pathlib.Path("tmp"),
+                pathlib.Path("rw.bam"),
+                threads=8,
+                linear_bam=pathlib.Path("linear.bam"),
+                qname_suffix=None,
+                collate=False,
+                keep_flagged=True,
+                flagged_bam=pathlib.Path("flagged.bam"),
+            )
+        )
         assert (
-            "rw.bam | samtools collate -u -O -@ 8 - "
-            "tmp/extract-collate | sentieon pgutil extract " in cmd
+            "--algo ReadWriter --bam_compression 1 "
+            "--output_flag_filter 0x900:0 rw.bam "
+            "--algo ReadWriter --bam_compression 1 "
+            "--output_flag_filter 0x900:0x100,0x800,0x900 flagged.bam "
+            "| sentieon pgutil extract "
+        ) in cmd
+
+    def test_stale_flagged_names(self):
+        cmd = str(
+            cmds.cmd_stale_flagged_names(
+                pathlib.Path("stale.txt"),
+                pathlib.Path("flagged.bam"),
+                pathlib.Path("ext.fq.gz"),
+                unzip="igzip",
+            )
+        )
+        assert cmd == (
+            "awk 'FILENAME == ARGV[1] { flagged[$1]; next } "
+            "FNR % 4 == 1 { n = substr($1, 2); "
+            "if (n in flagged) { print n; delete flagged[n] } }' "
+            "'<(samtools view flagged.bam | cut -f1)' "
+            "'<(igzip -dc ext.fq.gz)' >'stale.txt'"
+        )
+
+    def test_drop_stale_flagged(self):
+        cmd = str(
+            cmds.cmd_drop_stale_flagged(
+                pathlib.Path("kept.bam"),
+                pathlib.Path("flagged.bam"),
+                pathlib.Path("stale.txt"),
+            )
+        )
+        assert cmd == (
+            "samtools view --no-PG -@ 1 -b -N '^stale.txt' --write-index "
+            "-o 'kept.bam##idx##kept.bam.bai' flagged.bam"
         )
 
     @pytest.mark.parametrize("suffix", ["-PG", None])
