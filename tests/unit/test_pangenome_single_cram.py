@@ -7,6 +7,7 @@ import pathlib
 import sys
 from unittest.mock import patch
 
+import packaging.version
 import pytest
 
 sys.path.insert(
@@ -16,6 +17,9 @@ sys.path.insert(
 import test_sentieon_pangenome  # noqa: E402
 
 from sentieon_cli import command_strings as cmds  # noqa: E402
+from sentieon_cli.sentieon_pangenome import (  # noqa: E402
+    SENT_PANGENOME_MIN_VERSIONS,
+)
 from tests.utils.test_helpers import write_bundle  # noqa: E402
 
 TWO_NODES = ["0-95", "96-191"]
@@ -637,6 +641,12 @@ class TestCommandStrings:
             "if (n in flagged) { print n; delete flagged[n] } }' "
             "'<(samtools view flagged.bam | cut -f1)' "
             "'<(igzip -dc ext.fq.gz)' >'stale.txt'"
+        )
+
+    def test_samtools_supports_negated_qname_file(self):
+        """`samtools view -N ^FILE` needs samtools 1.19"""
+        assert SENT_PANGENOME_MIN_VERSIONS["samtools"] >= (
+            packaging.version.Version("1.19")
         )
 
     def test_drop_stale_flagged(self):

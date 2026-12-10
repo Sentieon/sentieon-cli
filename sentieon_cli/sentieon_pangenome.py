@@ -92,7 +92,9 @@ SENT_PANGENOME_MIN_VERSIONS = {
     "sentieon driver": packaging.version.Version("202503.02"),
     "vg": None,
     "bcftools": packaging.version.Version("1.22"),
-    "samtools": packaging.version.Version("1.16"),
+    # `samtools view -N ^FILE`, which drops the secondary and
+    # supplementary records of the extracted single-end reads
+    "samtools": packaging.version.Version("1.19"),
 }
 
 # Bundles from this version on select the single-CRAM flow: the bwa and
