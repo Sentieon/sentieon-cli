@@ -16,7 +16,7 @@ import packaging.version
 
 from . import command_strings as cmds
 from .archive import ar_load
-from .base_pangenome import BasePangenome
+from .base_pangenome import BasePangenome, DEFAULT_PANGENOME_CONTIG_PREFIX
 from .dag import DAG
 from .driver import (
     DNAscope,
@@ -75,8 +75,8 @@ HYBRID_PANGENOME_MIN_VERSIONS = {
 }
 
 # The last driver release whose `pgutil gfa2fa` handles only GRCh38
-# pangenomes. Non-GRCh38 runs on it (and older) extract the graph's
-# paths with `vg paths` instead, which is much slower.
+# pangenomes: it has no `--prefix`. Non-GRCh38 runs on it (and older)
+# extract the graph's paths with `vg paths` instead, which is much slower.
 PGUTIL_GFA2FA_GRCH38_ONLY_VERSION = packaging.version.Version("202503.04")
 
 # LongReadSV settings for finding graph update regions
@@ -1231,11 +1231,22 @@ class HybridPangenome(BasePangenome):
         ref_fai: pathlib.Path,
     ) -> Job:
         """Generate the FASTA sequences of the updated graph"""
+        # `gfa2fa` reads GRCh38#0# names by default, and only releases
+        # after PGUTIL_GFA2FA_GRCH38_ONLY_VERSION take `--prefix`. Other
+        # prefixes reach `pgutil` only on those releases.
+        prefix = self.contig_prefix()
         shell = (
             cmds.cmd_vg_gfa2fa(pangenome_fasta, pangenome_gfa)
             if self.gfa2fa_with_vg
             else cmds.cmd_pgutil_gfa2fa(
-                pangenome_fasta, ref_fai, pangenome_gfa
+                pangenome_fasta,
+                ref_fai,
+                pangenome_gfa,
+                prefix=(
+                    None
+                    if prefix == DEFAULT_PANGENOME_CONTIG_PREFIX
+                    else prefix
+                ),
             )
         )
         return Job(

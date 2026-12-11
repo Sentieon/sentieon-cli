@@ -405,10 +405,40 @@ class TestHybridPangenome:
         assert str(self.mock_ref) + ".fai" in gfa2fa_cmd
         assert "sample-pangenome.gfa" in gfa2fa_cmd
         assert "sample-pangenome.fa" in gfa2fa_cmd
+        # GRCh38#0# is gfa2fa's default; 202503.04 rejects `--prefix`
+        assert "--prefix" not in gfa2fa_cmd
 
         faidx_cmd = str(self._get_job(all_jobs, "faidx").shell)
         assert "samtools faidx" in faidx_cmd
         assert "sample-pangenome.fa" in faidx_cmd
+
+    def test_gfa2fa_contig_prefix(self):
+        """A non-GRCh38 graph passes its contig prefix to `pgutil gfa2fa`"""
+        pipeline = self.create_pipeline()
+        pipeline.pangenome_ref_name = "CHM13"
+        pipeline.pangenome_contig_prefix = "CHM13#0#"
+        dag = pipeline.build_dag()
+        _, all_jobs = self._get_all_job_names(dag)
+
+        gfa = self.mock_dir / "sample-pangenome.gfa"
+        fasta = self.mock_dir / "sample-pangenome.fa"
+        gfa2fa_cmd = str(self._get_job(all_jobs, "gfa2fa").shell)
+        assert gfa2fa_cmd == (
+            f"sentieon pgutil gfa2fa -F {self.mock_ref}.fai -g {gfa} "
+            f"--prefix 'CHM13#0#' -o {fasta}"
+        )
+
+    def test_gfa2fa_with_vg_paths_ignores_the_prefix(self):
+        """`vg paths` writes every path whatever the contig prefix"""
+        pipeline = self.create_pipeline()
+        pipeline.pangenome_contig_prefix = "CHM13#0#"
+        pipeline.gfa2fa_with_vg = True
+        dag = pipeline.build_dag()
+        _, all_jobs = self._get_all_job_names(dag)
+
+        gfa2fa_cmd = str(self._get_job(all_jobs, "gfa2fa").shell)
+        assert gfa2fa_cmd.startswith("vg paths -x ")
+        assert "CHM13#0#" not in gfa2fa_cmd
 
     def test_gfa2fa_with_vg_paths(self):
         """`vg paths` replaces `pgutil gfa2fa` when selected"""
@@ -617,6 +647,7 @@ class TestHybridPangenome:
             "mm2-lift",
             "graph-update-raw",
             "graph-update",
+            "gfa2fa",
             "pangenome-sv",
         ):
             cmd_str = str(self._get_job(all_jobs, job_name).shell)

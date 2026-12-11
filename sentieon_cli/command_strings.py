@@ -1972,8 +1972,15 @@ def cmd_pgutil_gfa2fa(
     out_fasta: pathlib.Path,
     ref_fai: pathlib.Path,
     gfa_file: pathlib.Path,
+    prefix: Optional[str] = None,
 ) -> Pipeline:
-    """Generate FASTA sequences from a pangenome graph"""
+    """Generate FASTA sequences from a pangenome graph
+
+    ``prefix`` is the graph's reference contig prefix, for graphs whose
+    prefix is not `gfa2fa`'s default, GRCh38#0#. `--prefix` was added in
+    driver release 202503.05, and earlier releases reject it.
+    """
+    prefix_args = ["--prefix", prefix] if prefix else []
     cmd = Command(
         "sentieon",
         "pgutil",
@@ -1982,6 +1989,7 @@ def cmd_pgutil_gfa2fa(
         str(ref_fai),
         "-g",
         str(gfa_file),
+        *prefix_args,
         "-o",
         str(out_fasta),
     )
