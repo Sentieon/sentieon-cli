@@ -8,7 +8,6 @@ import json
 import multiprocessing as mp
 import os
 import pathlib
-import shutil
 import sys
 import time
 from typing import Any, Dict, List, Optional, TypeVar
@@ -33,6 +32,7 @@ from .util import (
     SampleSex,
     __version__,
     path_arg,
+    remove_tmp_dir,
     tmp,
     versions_available,
 )
@@ -221,7 +221,7 @@ class BasePipeline(ABC):
                     self.check_execution(second_dag, executor)
             finally:
                 if not self.retain_tmpdir:
-                    shutil.rmtree(tmp_dir_str)
+                    remove_tmp_dir(tmp_dir_str)
             success = True
         finally:
             self.log_completion(success, start_time)

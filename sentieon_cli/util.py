@@ -15,6 +15,7 @@ import shutil
 import subprocess as sp
 import sys
 import tempfile
+import time
 from typing import (
     IO,
     Callable,
@@ -24,6 +25,7 @@ from typing import (
     Mapping,
     Optional,
     Tuple,
+    Union,
 )
 
 import packaging.version
@@ -149,6 +151,45 @@ def tmp():
     tmp_base = os.getenv("SENTIEON_TMPDIR")
     tmp_dir = tempfile.mkdtemp(dir=tmp_base)
     return tmp_dir
+
+
+def remove_tmp_dir(
+    path: Union[str, pathlib.Path], attempts: int = 3, delay: float = 0.5
+) -> bool:
+    """Remove a temporary directory, retrying and never raising.
+
+    A failed attempt is retried after `delay` seconds, since files created
+    while the tree is being removed (such as a macOS `.DS_Store`) make the
+    final `rmdir` fail. A directory that is already gone counts as
+    removed. When every attempt fails, a warning is logged and False is
+    returned.
+    """
+    last_error: Optional[OSError] = None
+    for attempt in range(attempts):
+        if attempt:
+            time.sleep(delay)
+        try:
+            shutil.rmtree(path)
+            return True
+        except FileNotFoundError as err:
+            if not os.path.lexists(path):
+                return True
+            last_error = err
+        except OSError as err:
+            last_error = err
+            logger.debug(
+                "Attempt %d to remove the temporary directory %s failed: %s",
+                attempt + 1,
+                path,
+                err,
+            )
+    logger.warning(
+        "Could not remove the temporary directory %s (%s); it can be "
+        "deleted manually",
+        path,
+        last_error,
+    )
+    return False
 
 
 def executable_version(cmd: str) -> Optional[packaging.version.Version]:
@@ -526,7 +567,7 @@ def check_expansion_hunter_read_mode(cmd: str = "ExpansionHunter") -> bool:
 def check_kmc_patch(kmc_cmd: str = "kmc") -> bool:
     """Check if the KMC version supports the required patch"""
     # Create a temporary directory for the test
-    with tempfile.TemporaryDirectory() as temp_dir:
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as temp_dir:
         temp_path = pathlib.Path(temp_dir)
         output_prefix = temp_path / "kmc_test"
 

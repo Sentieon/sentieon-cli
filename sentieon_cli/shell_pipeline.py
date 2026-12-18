@@ -79,7 +79,7 @@ class Context:
 
     def __init__(self, log_sink: Optional[JobLogSink] = None) -> None:
         # This directory is already unique per pipeline run
-        self.temp_dir = tempfile.TemporaryDirectory()
+        self.temp_dir = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         # Background tasks to wait for (e.g., proc sub processes)
         self.tasks: List[asyncio.Task[Any]] = []
         # Hold the commands run in this context
