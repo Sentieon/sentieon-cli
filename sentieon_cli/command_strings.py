@@ -1781,11 +1781,12 @@ def cmd_hapslice_minimap2(
     index: pathlib.Path,
     sample: str,
     threads: int = 1,
+    entry: str = "hapslice",
 ) -> Pipeline:
     """Align the haplotype slices to the reference"""
     driver = Driver(passthru=True)
     driver.add_algo(
-        LuaScript(script, [haplotypes, "-"], entry="hapslice"),
+        LuaScript(script, [haplotypes, "-"], entry=entry),
     )
     mm2_cmd = Command(
         "sentieon",

@@ -33,6 +33,13 @@ from .stages.alignment import (
     find_unzip,
 )
 from .stages.base import StageContext, driver_job
+from .stages.calling_flow import (
+    HAP_TABLE,
+    CallingFlow,
+    FlowFiles,
+    check_calling_flow,
+    load_calling_flow,
+)
 from .stages.cnv import CNV_MIN_VERSIONS
 from .stages.dedup import DedupStage
 from .stages.expansion import EXPANSION_MIN_VERSIONS
@@ -55,15 +62,16 @@ from .stages.ultima_pe import (
     AXELIOS_PLATFORM,
     SINGLE_END_PLATFORMS,
     ULTIMA_PE_PLATFORM,
-    ULTIMA_PE_READ_FILTER,
     ULTIMA_PLATFORM,
     ULTIMA_PLATFORMS,
+    bundle_calling_flow,
+    validate_ultima_pe,
+    with_read_tables,
+)
+from .stages.hap_table import (
     HapTableResult,
     HapTableStage,
     PrimaryIndexStage,
-    ultima_pe_env,
-    ultima_pe_repeat_model,
-    validate_ultima_pe,
 )
 from .util import (
     __version__,
@@ -207,6 +215,8 @@ class SentieonPangenome(BasePangenome):
         self.skip_small_variants = False
         # Set by `validate_bundle`
         self.single_cram = False
+        # The calling steps the bundle declares, if any
+        self.bundle_flow: Optional[CallingFlow] = None
 
     def _cnv_in_second_dag(self) -> bool:
         """CNV calling runs in the second, sex-aware DAG"""
@@ -416,12 +426,17 @@ class SentieonPangenome(BasePangenome):
                 "Expected model files not found in the model bundle file"
             )
             sys.exit(2)
+        self.bundle_flow = load_calling_flow(self.logger, bundle_info)
+        flow = self.calling_flow()
+        if flow is not None:
+            check_calling_flow(
+                self.logger, flow, bundle_members, haplotypes=True
+            )
         if self.tech == ULTIMA_PE_PLATFORM and not self.skip_small_variants:
-            validate_ultima_pe(
-                self.logger,
-                bundle_members,
-                bed=self.bed,
-                skip_version_check=self.skip_version_check,
+            validate_ultima_pe(self.logger, bed=self.bed)
+        if flow is not None:
+            require_versions(
+                flow.min_versions, skip=self.skip_version_check
             )
 
         self.has_cnv_model = "cnv.model" in bundle_members
@@ -581,7 +596,6 @@ class SentieonPangenome(BasePangenome):
             )
         raw_vcf = self.tmp_dir.joinpath("sample-dnascope.vcf.gz")
         transfer_vcf = self.tmp_dir.joinpath("sample-dnascope_transfer.vcf.gz")
-        repeat_model = self.tmp_dir.joinpath("sample-repeat.model")
         nofilt_vcf = self.tmp_dir.joinpath("sample-dnascope_nofilt.vcf.gz")
 
         bwa_lc_dependencies: Set[Job] = set()
@@ -845,16 +859,16 @@ class SentieonPangenome(BasePangenome):
                 str(ctx.output_vcf).replace(".vcf.gz", "_sv.vcf.gz")
             )
 
-        # UltimaPE: small variants only
-        ultima_pe = (
-            self.tech.upper() == ULTIMA_PE_PLATFORM
-            and not self.skip_small_variants
-        )
+        # The bundle's calling steps: small variants only
+        flow = self.calling_flow()
+        flow_files: Optional[FlowFiles] = None
+        if flow is not None:
+            flow_files = FlowFiles.for_run(flow, bundle, self.tmp_dir)
         read_filters: List[str] = []
         if self.tech.upper() == "ULTIMA":
             read_filters.append("UltimaReadFilter")
-        elif ultima_pe:
-            read_filters.append(ULTIMA_PE_READ_FILTER)
+        if flow is not None:
+            read_filters.extend(flow.read_filters)
         run_calling = not (self.skip_small_variants and not self.call_svs)
 
         # Single-CRAM flow with BAM/CRAM input, which is assumed to be
@@ -903,8 +917,8 @@ class SentieonPangenome(BasePangenome):
                     gq_bands=self.gq_bands if self.gvcf else None,
                 )
             )
-            if ultima_pe:
-                algos.append(ultima_pe_repeat_model(repeat_model))
+            if flow is not None and flow_files is not None:
+                algos.extend(flow_files.pass_algos(flow))
         if sv_vcf and gfa_file:
             algos.append(
                 PangenomeSV(
@@ -915,14 +929,28 @@ class SentieonPangenome(BasePangenome):
             )
         if readwriter_with_calling:
             algos.append(ReadWriter(out_aln))
+
+        # A calling pass that reads the hap table waits for it
+        hap_table: Optional[HapTableResult] = None
+        call_env: Optional[Dict[str, str]] = None
+        call_dependencies = set(dnascope_dependencies)
+        if flow is not None and flow_files is not None:
+            call_env = flow_files.env(flow)
+            if self.tech.upper() == ULTIMA_PE_PLATFORM:
+                call_env = with_read_tables(call_env)
+            if flow.hap_table is not None and HAP_TABLE in flow.pass_names():
+                hap_table = self.add_hap_table(
+                    dag, ctx, flow, flow_files, sample_fasta, fasta_job
+                )
+                call_dependencies.update(hap_table.terminal)
         call = DNAscopeStage(
             ctx=ctx,
             algos=algos,
             inputs=dnascope_bams,
             interval=self.bed,
             read_filter=read_filters,
-            env=ultima_pe_env(bundle) if ultima_pe else None,
-        ).add_to(dag, dnascope_dependencies)
+            env=call_env or None,
+        ).add_to(dag, call_dependencies)
 
         if self.skip_small_variants:
             # SV calling only. CNV calling is sex-aware and runs in the
@@ -947,20 +975,29 @@ class SentieonPangenome(BasePangenome):
         if not update_depths:
             snv_apply_vcf = small_variants_out
 
-        # UltimaPE: post.lua with the hap-length table before DNAModelApply
+        # The bundle's hap table and post step, before DNAModelApply
         post: Optional[PostSpec] = None
-        if ultima_pe:
-            hap_table = self.add_hap_table(dag, ctx, sample_fasta, fasta_job)
-            post = PostSpec(
-                script=bundle.joinpath("ultima.model"),
-                repeat_model=repeat_model,
-                out_vcf=(
-                    nofilt_vcf if not self.skip_model_apply else snv_apply_vcf
-                ),
-                hap_table=hap_table.table,
-                interval=self.bed,
-                after=frozenset(hap_table.terminal),
-            )
+        if flow is not None and flow_files is not None:
+            if flow.hap_table is not None and hap_table is None:
+                hap_table = self.add_hap_table(
+                    dag, ctx, flow, flow_files, sample_fasta, fasta_job
+                )
+            if flow.post is not None:
+                post_after: Set[Job] = set()
+                if hap_table is not None and HAP_TABLE in flow.post_names():
+                    post_after = hap_table.terminal
+                post = PostSpec(
+                    script=flow_files.member(flow.post.script),
+                    args=flow_files.post_args(flow),
+                    entry=flow.post.entry,
+                    out_vcf=(
+                        nofilt_vcf
+                        if not self.skip_model_apply
+                        else snv_apply_vcf
+                    ),
+                    interval=self.bed,
+                    after=frozenset(post_after),
+                )
 
         # Transfer annotations from the pop_vcf, then apply the model
         transfer: Optional[TransferSpec] = None
@@ -1006,15 +1043,23 @@ class SentieonPangenome(BasePangenome):
 
         return dag
 
+    def calling_flow(self) -> Optional[CallingFlow]:
+        """The bundle's calling steps for this run"""
+        if self.skip_small_variants:
+            return None
+        return bundle_calling_flow(self.bundle_flow, self.tech, hap_table=True)
+
     def add_hap_table(
         self,
         dag: DAG,
         ctx: StageContext,
+        flow: CallingFlow,
+        flow_files: FlowFiles,
         sample_fasta: pathlib.Path,
         fasta_job: Job,
     ) -> HapTableResult:
         """Add the hap-length table jobs"""
-        bundle = self.required(self.model_bundle, "model_bundle")
+        step = self.required(flow.hap_table, "hap_table")
         index = PrimaryIndexStage(
             ctx=ctx,
             fai_data=self.fai_data,
@@ -1023,13 +1068,15 @@ class SentieonPangenome(BasePangenome):
         rg = self.fastq_readgroup or self.bam_readgroups[0]
         return HapTableStage(
             ctx=ctx,
-            script=bundle.joinpath("ultima.model"),
+            script=flow_files.member(step.script),
             haplotypes=sample_fasta,
             index=index.index,
             sample=rg.get("SM", "sample"),
             fai_data=self.fai_data,
             haps_bam=self.tmp_dir.joinpath("haps.bam"),
-            table=self.tmp_dir.joinpath("haplen.tsv.gz"),
+            table=flow_files[HAP_TABLE],
+            slice_entry=step.slice_entry,
+            table_entry=step.table_entry,
         ).add_to(dag, {fasta_job} | index.terminal)
 
     def bwa_extract_stage(

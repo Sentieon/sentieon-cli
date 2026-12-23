@@ -33,6 +33,12 @@ from .stages.alignment import (
     find_unzip,
 )
 from .stages.base import StageContext, driver_job, rm_job
+from .stages.calling_flow import (
+    CallingFlow,
+    FlowFiles,
+    check_calling_flow,
+    load_calling_flow,
+)
 from .stages.preprocessing import (
     ShortReadPreprocessingStage,
     SrPreprocessingResult,
@@ -52,11 +58,10 @@ from .stages.small_variants import (
 from .stages.transfer import TransferConfig
 from .stages.ultima_pe import (
     ULTIMA_PE_PLATFORM,
-    ULTIMA_PE_READ_FILTER,
     ULTIMA_PLATFORMS,
-    ultima_pe_env,
-    ultima_pe_repeat_model,
+    bundle_calling_flow,
     validate_ultima_pe,
+    with_read_tables,
 )
 from .util import (
     default_pcr_free,
@@ -274,6 +279,8 @@ class DNAscopePipeline(BasePipeline):
         self.assay = "WGS"
         self.consensus = False
         self.skip_small_variants = False
+        # The calling steps the bundle declares, if any
+        self.bundle_flow: Optional[CallingFlow] = None
         self.skip_svs = False
         self.skip_metrics = False
         self.skip_multiqc = False
@@ -384,8 +391,10 @@ class DNAscopePipeline(BasePipeline):
             or bundle_info.get("shortReadPlatform")
             or ""
         ).upper()
+        self.bundle_flow = load_calling_flow(self.logger, bundle_info)
         if self.tech == ULTIMA_PE_PLATFORM:
-            self.validate_ultima_pe_bundle(bundle, bundle_info)
+            self.validate_ultima_pe_bundle(bundle_info)
+        self.validate_calling_flow(bundle)
         self.pcr_free = default_pcr_free(
             self.logger,
             self.tech,
@@ -424,21 +433,34 @@ class DNAscopePipeline(BasePipeline):
             )
             sys.exit(2)
 
-    def validate_ultima_pe_bundle(
-        self, bundle: pathlib.Path, bundle_info: Dict[str, Any]
-    ) -> None:
-        """Check an UltimaPE model bundle"""
+    def validate_ultima_pe_bundle(self, bundle_info: Dict[str, Any]) -> None:
+        """Check that an UltimaPE model bundle is for this pipeline"""
         if bundle_info.get("pipeline") != "DNAscope":
             self.logger.error("The model bundle is for a different pipeline.")
             sys.exit(2)
+
+    def calling_flow(self) -> Optional[CallingFlow]:
+        """The bundle's calling steps for this run"""
         if self.skip_small_variants:
-            return
-        validate_ultima_pe(
-            self.logger,
-            ar_load(str(bundle)),
-            bed=self.bed,
-            skip_version_check=self.skip_version_check,
+            return None
+        return bundle_calling_flow(
+            self.bundle_flow, self.tech, hap_table=False
         )
+
+    def validate_calling_flow(self, bundle: pathlib.Path) -> None:
+        """Check the bundle and the run against the bundle's calling steps"""
+        flow = self.calling_flow()
+        if flow is not None:
+            # This pipeline samples no haplotypes to build a hap table from
+            check_calling_flow(
+                self.logger, flow, ar_load(str(bundle)), haplotypes=False
+            )
+        if self.tech == ULTIMA_PE_PLATFORM and not self.skip_small_variants:
+            validate_ultima_pe(self.logger, bed=self.bed)
+        if flow is not None:
+            require_versions(
+                flow.min_versions, skip=self.skip_version_check
+            )
 
     def configure(self) -> None:
         self.configure_alignment()
@@ -646,17 +668,23 @@ class DNAscopePipeline(BasePipeline):
         out_svs = pathlib.Path(
             str(ctx.output_vcf).replace(".vcf.gz", "_svs.vcf.gz")
         )
-        ultima_pe = self.tech == ULTIMA_PE_PLATFORM
+        # The bundle's calling steps
+        flow = self.calling_flow()
+        flow_files: Optional[FlowFiles] = None
+        call_env: Optional[Dict[str, str]] = None
         read_filters: List[str] = []
         if self.tech == "ULTIMA":
             read_filters.append("UltimaReadFilter")
-        elif ultima_pe:
-            read_filters.append(ULTIMA_PE_READ_FILTER)
+        if flow is not None:
+            flow_files = FlowFiles.for_run(flow, bundle, ctx.tmp_dir)
+            call_env = flow_files.env(flow)
+            if self.tech == ULTIMA_PE_PLATFORM:
+                call_env = with_read_tables(call_env)
+            read_filters.extend(flow.read_filters)
         pcr_indel_model = dnascope_pcr_indel_model(
             self.pcr_free, self.pcr_indel_model
         )
         model = bundle.joinpath("dnascope.model")
-        repeat_model = ctx.tmp_dir.joinpath("sample-repeat.model")
 
         # Call variants with DNAscope
         emit_mode = "variant"
@@ -683,8 +711,8 @@ class DNAscopePipeline(BasePipeline):
                 gq_bands=gq_bands,
             )
         ]
-        if ultima_pe:
-            algos.append(ultima_pe_repeat_model(repeat_model))
+        if flow is not None and flow_files is not None:
+            algos.extend(flow_files.pass_algos(flow))
         if not self.skip_svs:
             algos.append(
                 DNAscope(
@@ -700,7 +728,7 @@ class DNAscopePipeline(BasePipeline):
             interval=self.bed,
             interval_padding=self.interval_padding,
             read_filter=read_filters,
-            env=ultima_pe_env(bundle) if ultima_pe else None,
+            env=call_env or None,
         ).add_to(dag, upstream)
 
         # Transfer annotations from the pop_vcf, then genotype and filter
@@ -716,12 +744,13 @@ class DNAscopePipeline(BasePipeline):
                 config=TransferConfig.from_pipeline(self),
                 out_vcf=transfer_vcf,
             )
-        # UltimaPE: post.lua before DNAModelApply
+        # The bundle's post step, before DNAModelApply
         post: Optional[PostSpec] = None
-        if ultima_pe:
+        if flow is not None and flow_files is not None and flow.post:
             post = PostSpec(
-                script=bundle.joinpath("ultima.model"),
-                repeat_model=repeat_model,
+                script=flow_files.member(flow.post.script),
+                args=flow_files.post_args(flow),
+                entry=flow.post.entry,
                 out_vcf=ctx.tmp_dir.joinpath("sample-dnascope_nofilt.vcf.gz"),
                 interval=self.bed,
                 interval_padding=self.interval_padding,

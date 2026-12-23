@@ -5,7 +5,17 @@ Small-variant calling, annotation transfer, and genotyping
 import argparse
 from dataclasses import dataclass
 import pathlib
-from typing import Any, Dict, FrozenSet, Iterable, List, Optional, Set, Union
+from typing import (
+    Any,
+    Dict,
+    FrozenSet,
+    Iterable,
+    List,
+    Optional,
+    Set,
+    Tuple,
+    Union,
+)
 
 from ..dag import DAG
 from ..driver import BaseAlgo, DNAModelApply, GVCFtyper, LuaScript
@@ -192,12 +202,15 @@ class ApplySpec:
 
 @dataclass(frozen=True)
 class PostSpec:
-    """A post-processing script run before DNAModelApply"""
+    """A post-processing script run before DNAModelApply.
+
+    The script runs as `--algo Lua [-e entry] script args... in out`.
+    """
 
     script: pathlib.Path
-    repeat_model: pathlib.Path
     out_vcf: pathlib.Path
-    hap_table: Optional[pathlib.Path] = None
+    args: Tuple[Union[pathlib.Path, str], ...] = ()
+    entry: Optional[str] = None
     interval: Optional[Union[pathlib.Path, str]] = None
     interval_padding: Optional[int] = None
     after: FrozenSet[Job] = frozenset()
@@ -296,15 +309,13 @@ class TransferApplyStage(Stage):
         """Run the post-processing script on ``in_vcf``"""
         assert self.post is not None
         args: List[Union[pathlib.Path, str]] = [
-            "--repeat-model",
-            self.post.repeat_model,
+            *self.post.args,
+            in_vcf,
+            self.post.out_vcf,
         ]
-        if self.post.hap_table is not None:
-            args.extend(["--hap-table", self.post.hap_table])
-        args.extend(["--lambda", "2", in_vcf, self.post.out_vcf])
         return driver_job(
             self.ctx,
-            [LuaScript(self.post.script, args)],
+            [LuaScript(self.post.script, args, entry=self.post.entry)],
             name="post-lua",
             task_name="post-lua",
             interval=self.post.interval,

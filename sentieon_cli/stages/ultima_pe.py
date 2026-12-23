@@ -2,22 +2,26 @@
 UltimaPE model bundle support
 """
 
-from dataclasses import dataclass
 import logging
 import os
 import pathlib
-import re
 import sys
-from typing import Dict, Iterable, List, Optional
+from typing import Dict, Optional
 
 import packaging.version
 
-from .. import command_strings as cmds
-from ..dag import DAG
-from ..driver import LuaScript, RepeatModel
-from ..job import Job
-from ..util import require_versions
-from .base import Stage, StageResult, driver_job
+from ..driver import RepeatModel
+from .calling_flow import CallingFlow, HapTableStep, PassAlgo, PostStep
+from .hap_table import (  # noqa: F401
+    HAPLEN_CONTIG,
+    NON_PRIMARY_CONTIG,
+    HapTableResult,
+    HapTableStage,
+    PrimaryIndexResult,
+    PrimaryIndexStage,
+    haplen_intervals,
+    primary_contigs,
+)
 
 ULTIMA_PLATFORM = "ULTIMA"
 ULTIMA_PE_PLATFORM = "ULTIMAPE"
@@ -40,32 +44,24 @@ ULTIMA_PE_BUNDLE_MEMBERS = (
     "ultima.model",
 )
 
+# The script with the hap-table entries and the post step
+ULTIMA_PE_SCRIPT = "ultima.model"
+
+# Where the calling pass looks for the read-model tables
+TABLES_ENV = "HMGL_TABLES"
 # User read-model tables, in place of the bundle's
 READ_TABLES_ENV = "ULTIMA_READ_TABLES"
 
-# Contigs excluded from the primary-contig index
-NON_PRIMARY_CONTIG = re.compile(r"_alt$|^HLA-|_decoy$|^chrEBV$")
-
-# Contigs of the hap-length table
-HAPLEN_CONTIG = re.compile(r"^(chr)?([1-9]|1[0-9]|2[0-2]|X|Y)$")
-
-
 def validate_ultima_pe(
     logger: logging.Logger,
-    bundle_members: Iterable[str],
     *,
     bed: Optional[pathlib.Path],
-    skip_version_check: bool,
 ) -> None:
-    """Check the run's inputs for an UltimaPE bundle"""
-    members = set(bundle_members)
-    missing = [m for m in ULTIMA_PE_BUNDLE_MEMBERS if m not in members]
-    if missing:
-        logger.error(
-            "Expected model files not found in the model bundle file: %s",
-            ", ".join(missing),
-        )
-        sys.exit(2)
+    """Check the run's inputs for an UltimaPE bundle.
+
+    The bundle's members and the tool versions are checked with its
+    calling flow.
+    """
     if bed is None:
         logger.warning(
             "A BED file is recommended with an UltimaPE model bundle. "
@@ -83,7 +79,6 @@ def validate_ultima_pe(
             "HMGL_TABLES is ignored; set %s to use other read-model tables.",
             READ_TABLES_ENV,
         )
-    require_versions(ULTIMA_PE_MIN_VERSIONS, skip=skip_version_check)
 
 
 def ultima_pe_repeat_model(output: pathlib.Path) -> RepeatModel:
@@ -100,126 +95,59 @@ def ultima_pe_repeat_model(output: pathlib.Path) -> RepeatModel:
 
 
 def ultima_pe_env(bundle: pathlib.Path) -> Dict[str, str]:
-    """Environment for the UltimaPE DNAscope pass"""
+    """Environment for the DNAscope pass of a released UltimaPE bundle"""
+    return with_read_tables({TABLES_ENV: str(bundle)})
+
+
+def with_read_tables(env: Dict[str, str]) -> Dict[str, str]:
+    """``env`` with the user's read-model tables in place of the bundle's"""
     tables = os.environ.get(READ_TABLES_ENV)
-    return {"HMGL_TABLES": os.path.abspath(tables) if tables else str(bundle)}
+    if not tables or TABLES_ENV not in env:
+        return env
+    return {**env, TABLES_ENV: os.path.abspath(tables)}
 
 
-def primary_contigs(fai_data: Dict[str, Dict[str, int]]) -> List[str]:
-    """Primary contigs of the reference"""
-    return [c for c in fai_data if not NON_PRIMARY_CONTIG.search(c)]
+def ultima_pe_flow(*, hap_table: bool) -> CallingFlow:
+    """The calling steps of a released UltimaPE bundle, which declares none.
 
-
-def haplen_intervals(fai_data: Dict[str, Dict[str, int]]) -> List[str]:
-    """BED lines for the hap-length table"""
-    return [
-        f"{c}\t0\t{v['length']}\n"
-        for c, v in fai_data.items()
-        if HAPLEN_CONTIG.match(c)
-    ]
-
-
-@dataclass(kw_only=True)
-class PrimaryIndexResult(StageResult):
-    """The jobs and the index of `PrimaryIndexStage`"""
-
-    index: pathlib.Path
-
-
-@dataclass(kw_only=True)
-class PrimaryIndexStage(Stage):
-    """minimap2 index of the reference's primary contigs"""
-
-    fai_data: Dict[str, Dict[str, int]]
-    prefix: pathlib.Path
-
-    def add_to(
-        self, dag: DAG, upstream: Iterable[Job] = ()
-    ) -> PrimaryIndexResult:
-        deps = set(upstream)
-        contigs = pathlib.Path(str(self.prefix) + ".contigs")
-        fasta = pathlib.Path(str(self.prefix) + ".fa")
-        index = pathlib.Path(str(self.prefix) + ".asm5.mmi")
-        if not self.ctx.dry_run:
-            contigs.write_text(
-                "".join(f"{c}\n" for c in primary_contigs(self.fai_data))
-            )
-
-        fasta_job = Job(
-            cmds.cmd_samtools_faidx_regions(
-                fasta, self.ctx.reference, contigs
+    ``hap_table`` adds the hap-length table, for the pipelines that sample
+    the haplotypes from a pangenome.
+    """
+    # The arguments between `--algo RepeatModel` and the output
+    repeat_model = ultima_pe_repeat_model(pathlib.Path("output"))
+    repeat_args = repeat_model.build_cmd()[2:-1]
+    post_args = ["--repeat-model", "{repeat_model}"]
+    if hap_table:
+        post_args.extend(["--hap-table", "{hap_table}"])
+    post_args.extend(["--lambda", "2"])
+    return CallingFlow(
+        read_filters=(ULTIMA_PE_READ_FILTER,),
+        env={TABLES_ENV: "{bundle}"},
+        algos=(
+            PassAlgo(
+                name="repeat_model",
+                algo=RepeatModel.name,
+                args=tuple(repeat_args),
+                file="sample-repeat.model",
             ),
-            "primary-fasta",
-            0,
-            task_name="hap-table",
-        )
-        index_job = Job(
-            cmds.cmd_minimap2_index(
-                index, fasta, "asm5", threads=self.ctx.cores
-            ),
-            "primary-index",
-            0,
-            task_name="hap-table",
-        )
-        dag.add_job(fasta_job, deps)
-        dag.add_job(index_job, {fasta_job})
-        return PrimaryIndexResult(
-            jobs=[fasta_job, index_job],
-            terminal={index_job},
-            index=index,
-        )
+        ),
+        hap_table=HapTableStep(script=ULTIMA_PE_SCRIPT) if hap_table else None,
+        post=PostStep(script=ULTIMA_PE_SCRIPT, args=tuple(post_args)),
+        members=ULTIMA_PE_BUNDLE_MEMBERS,
+        min_versions=dict(ULTIMA_PE_MIN_VERSIONS),
+    )
 
 
-@dataclass(kw_only=True)
-class HapTableResult(StageResult):
-    """The jobs and the table of `HapTableStage`"""
+def bundle_calling_flow(
+    declared: Optional[CallingFlow], platform: str, *, hap_table: bool
+) -> Optional[CallingFlow]:
+    """The calling steps of a bundle.
 
-    table: pathlib.Path
-
-
-@dataclass(kw_only=True)
-class HapTableStage(Stage):
-    """Hap-length table from the sample's haplotypes"""
-
-    script: pathlib.Path
-    haplotypes: pathlib.Path
-    index: pathlib.Path
-    sample: str
-    fai_data: Dict[str, Dict[str, int]]
-    haps_bam: pathlib.Path
-    table: pathlib.Path
-
-    def add_to(self, dag: DAG, upstream: Iterable[Job] = ()) -> HapTableResult:
-        deps = set(upstream)
-        bed = pathlib.Path(str(self.table).removesuffix(".tsv.gz") + ".bed")
-        if not self.ctx.dry_run:
-            bed.write_text("".join(haplen_intervals(self.fai_data)))
-
-        haps_job = Job(
-            cmds.cmd_hapslice_minimap2(
-                self.haps_bam,
-                self.script,
-                self.haplotypes,
-                self.index,
-                self.sample,
-                threads=self.ctx.cores,
-            ),
-            "haps-bam",
-            self.ctx.cores,
-            task_name="hap-table",
-        )
-        haplen_job = driver_job(
-            self.ctx,
-            [LuaScript(self.script, [self.table], entry="haplen")],
-            name="haplen",
-            task_name="hap-table",
-            inputs=[self.haps_bam],
-            interval=bed,
-        )
-        dag.add_job(haps_job, deps)
-        dag.add_job(haplen_job, {haps_job})
-        return HapTableResult(
-            jobs=[haps_job, haplen_job],
-            terminal={haplen_job},
-            table=self.table,
-        )
+    They are the ones its ``bundle_info.json`` declares. A released UltimaPE
+    bundle declares none, and gets `ultima_pe_flow`.
+    """
+    if declared is not None:
+        return declared
+    if platform.upper() == ULTIMA_PE_PLATFORM:
+        return ultima_pe_flow(hap_table=hap_table)
+    return None

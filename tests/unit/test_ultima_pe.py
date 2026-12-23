@@ -929,10 +929,14 @@ class TestTransferApplyPost:
     """post.lua between the transfer and DNAModelApply"""
 
     @staticmethod
-    def post_spec(tmp_path, **kwargs) -> PostSpec:
+    def post_spec(tmp_path, hap_table=None, **kwargs) -> PostSpec:
+        args = ["--repeat-model", tmp_path / "repeat.model"]
+        if hap_table is not None:
+            args.extend(["--hap-table", hap_table])
+        args.extend(["--lambda", "2"])
         return PostSpec(
             script=tmp_path / "ultima.model",
-            repeat_model=tmp_path / "repeat.model",
+            args=tuple(args),
             out_vcf=tmp_path / "nofilt.vcf.gz",
             **kwargs,
         )

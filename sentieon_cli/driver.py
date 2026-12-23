@@ -602,6 +602,21 @@ class LuaScript(BaseAlgo):
         return cmd
 
 
+class RawAlgo(BaseAlgo):
+    """An algo given by its name, with its arguments as written"""
+
+    def __init__(
+        self,
+        name: str,
+        args: Sequence[Union[pathlib.Path, str]] = (),
+    ):
+        self.name = name
+        self.args = list(args)
+
+    def build_cmd(self) -> List[str]:
+        return ["--algo", self.name, *[str(arg) for arg in self.args]]
+
+
 class BaseDriver:
     """A base class for the Sentieon driver"""
 
